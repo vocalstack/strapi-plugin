@@ -14,15 +14,18 @@ const PERSONAL = { id: '7b0d7c0e-0000-4000-8000-000000000002', name: 'Personal w
 const realFetch = globalThis.fetch;
 afterEach(() => { globalThis.fetch = realFetch; });
 
-/** Answers by path; records every request. */
+/** A refusal in the shape of the contract's `ApiErrorBody`. */
+const refusal = (status, code, message) => ({ body: { code, data: { retryable: false }, defined: true, message, requestId: 'req_1', status }, status });
+
+/** Answers by path; records every request (the plugin's calls reach fetch through the VocalStack SDK). */
 function vocalstack(routes) {
   const calls = [];
   globalThis.fetch = (async (input, init = {}) => {
     const url = new URL(String(input));
     const headers = new Headers(init.headers);
-    const call = { auth: headers.get('authorization'), body: init.body ? String(init.body) : '', method: init.method ?? 'GET', url: url.toString() };
+    const call = { agent: headers.get('user-agent'), auth: headers.get('authorization'), body: init.body ? String(init.body) : '', form: init.body instanceof FormData ? init.body : undefined, headers, method: init.method ?? 'GET', url: url.toString() };
     calls.push(call);
-    const answer = (routes[`${call.method} ${url.pathname}`] ?? (() => ({ body: { error: { code: 'not_found', message: 'Not found.' } }, status: 404 })))(call);
+    const answer = (routes[`${call.method} ${url.pathname}`] ?? (() => refusal(404, 'not_found', 'Not found.')))(call);
     if (answer.type) return new Response(answer.body, { headers: { 'content-type': answer.type }, status: answer.status ?? 200 });
     return new Response(JSON.stringify(answer.body ?? {}), { headers: { 'content-type': 'application/json' }, status: answer.status ?? 200 });
   });
@@ -37,6 +40,7 @@ function strapiWith(config, stored = {}, entry) {
     db: { query: () => ({ findOne: async () => ({ id: 5, mime: 'audio/mpeg', name: 'talk.mp3' }) }) },
     documents: () => ({
       findFirst: async () => state.entry ?? null,
+      create: async ({ data }) => (state.entry = { documentId: 'd1', ...data }),
       findMany: async () => (state.entry ? [state.entry] : []),
       update: async ({ data }) => (state.entry = { ...state.entry, ...data }),
     }),
@@ -316,4 +320,120 @@ test('a finished transcript saved with only a recording id stays as it was, and 
   assert.equal(c.body.status, 'done');
   assert.equal(c.body.transcript.transcript, 'Kept.');
   assert.equal(calls.length, 0);
+});
+
+const pkg = createRequire(import.meta.url)('../package.json');
+const QUEUED = { id: 'tx_new', job: { attempts: 0, createdAt: '2026-11-13T00:00:00Z', hasAudio: true, progress: { pct: 0, processedS: 0, segmentsDone: 0 }, state: 'queued', transcriptionId: 'tx_new' }, name: 'talk.mp3' };
+
+test('every call names the plugin and its version, so VocalStack records the origin', async () => {
+  const calls = vocalstack({ 'GET /v1/me': () => ({ body: { workspace: ACME } }), 'POST /v1/connect/token': () => refusal(503, 'unavailable', 'Down.') });
+  const { controller } = strapiWith({ oneClickConnect: true }, { apiKey: 'vs_key_old' });
+  await controller.connection(ctx({ query: { check: '1' } }));
+  await controller.callback(ctx({ query: { code: 'abc', state: await started(controller) } }));
+  const api = calls.filter((x) => x.url.includes('/v1/'));
+  assert.deepEqual(api.map((x) => new URL(x.url).pathname), ['/v1/me', '/v1/connect/token']);
+  for (const call of api) assert.equal(call.agent, `VocalStack-Strapi/${pkg.version}`);
+});
+
+test('a public link is sent as a link: name, language and an idempotency key go with it', async () => {
+  const calls = vocalstack({ 'POST /v1/transcriptions': () => ({ body: QUEUED, status: 201 }) });
+  const { controller, state } = strapiWith({ fileURL: () => 'https://cdn.example.com/talk.mp3', spokenLanguage: 'en' }, { apiKey: 'vs_key' });
+  const c = ctx({ params: { fileId: '5' } });
+  await controller.transcribe(c);
+  assert.equal(c.status, 202);
+  assert.equal(c.body.status, 'processing');
+  assert.equal(c.body.phase, 'queued');
+  assert.equal(state.entry.jobTranscriptionId, 'tx_new');
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].auth, 'Bearer vs_key');
+  assert.equal(calls[0].headers.get('content-type'), 'application/json');
+  assert.match(calls[0].headers.get('idempotency-key'), /^strapi:file:5:/);
+  assert.deepEqual(JSON.parse(calls[0].body), { name: 'talk.mp3', settings: { spokenLanguage: 'en' }, url: 'https://cdn.example.com/talk.mp3' });
+});
+
+test('a file VocalStack cannot reach is sent as bytes, in a `file` part beside its `options`', async () => {
+  const calls = vocalstack({
+    'GET /uploads/talk.mp3': () => ({ body: Buffer.from('ID3 not really audio'), type: 'audio/mpeg' }),
+    'POST /v1/transcriptions': () => ({ body: QUEUED, status: 201 }),
+  });
+  const { controller, state } = strapiWith({ fileURL: () => 'http://localhost:1337/uploads/talk.mp3' }, { apiKey: 'vs_key' });
+  const c = ctx({ params: { fileId: '5' } });
+  await controller.transcribe(c);
+  assert.equal(c.status, 202);
+  assert.equal(state.entry.status, 'processing');
+  const sent = calls.find((x) => x.url.endsWith('/v1/transcriptions'));
+  assert.deepEqual(JSON.parse(sent.form.get('options')), { name: 'talk.mp3' });
+  assert.equal(sent.form.get('file').name, 'talk.mp3');
+  assert.equal(await sent.form.get('file').text(), 'ID3 not really audio');
+  assert.match(sent.headers.get('idempotency-key'), /^strapi:file:5:/);
+  assert.equal(sent.headers.get('content-type'), null); // fetch writes the multipart boundary itself
+});
+
+test("VocalStack's refusals reach the admin with their status, code and sentence; a refused key asks to reconnect", async () => {
+  vocalstack({ 'POST /v1/transcriptions': () => refusal(402, 'insufficient_credit', 'There is no credit left.') });
+  const { controller } = strapiWith({ fileURL: () => 'https://cdn.example.com/talk.mp3' }, { apiKey: 'vs_key' });
+  const c = ctx({ params: { fileId: '5' } });
+  await controller.transcribe(c);
+  assert.equal(c.status, 402);
+  assert.equal(JSON.stringify(c.body).includes('There is no credit left.'), true);
+  assert.equal(JSON.stringify(c.body).includes('insufficient_credit'), true);
+
+  vocalstack({ 'POST /v1/transcriptions': () => refusal(401, 'invalid_token', 'The API key is not valid.') });
+  const again = ctx({ params: { fileId: '5' } });
+  await controller.transcribe(again);
+  assert.equal(again.status, 409);
+  assert.equal(JSON.stringify(again.body).includes('The VocalStack API key was refused. Reconnect VocalStack.'), true);
+});
+
+test('a pasted key VocalStack refuses is not saved; an answer that is not VocalStack\'s, or none, is told apart', async () => {
+  vocalstack({ 'GET /v1/me': () => refusal(401, 'invalid_token', 'The API key is not valid.') });
+  const { controller, state } = strapiWith({}, {});
+  const refused = ctx({ request: { body: { apiKey: 'vs_key_wrong' } } });
+  await controller.saveKey(refused);
+  assert.equal(refused.status, 400);
+  assert.equal(JSON.stringify(refused.body).includes('VocalStack refused that key.'), true);
+  assert.equal(state.stored.apiKey, undefined);
+
+  vocalstack({ 'GET /v1/me': () => ({ body: '<html>Bad gateway</html>', status: 502, type: 'text/html' }) });
+  const proxy = ctx({ request: { body: { apiKey: 'vs_key_wrong' } } });
+  await controller.saveKey(proxy);
+  assert.equal(JSON.stringify(proxy.body).includes('VocalStack answered 502'), true);
+
+  globalThis.fetch = async () => { throw new TypeError('fetch failed'); };
+  const down = ctx({ request: { body: { apiKey: 'vs_key_wrong' } } });
+  await controller.saveKey(down);
+  assert.equal(down.status, 400);
+  assert.equal(JSON.stringify(down.body).includes('VocalStack is unavailable, try again shortly.'), true);
+  assert.equal(state.stored.apiKey, undefined);
+});
+
+test('a stop that comes too late (409) takes the finished job\'s transcript instead', async () => {
+  const calls = vocalstack({
+    'GET /v1/transcriptions/tx_run/job': () => ({ body: DONE_JOB }),
+    'GET /v1/transcriptions/tx_run/transcript': () => ({ body: TRANSCRIPT }),
+    'POST /v1/transcriptions/tx_run/stop': () => refusal(409, 'invalid_state', 'The transcription has already ended.'),
+  });
+  const { controller, state } = strapiWith({}, { apiKey: 'vs_key' }, { documentId: 'd1', fileId: 5, jobTranscriptionId: 'tx_run', status: 'processing' });
+  const c = ctx({ params: { fileId: '5' } });
+  await controller.stop(c);
+  assert.equal(c.body.status, 'done');
+  assert.equal(state.entry.transcript, 'Hello there.');
+  assert.deepEqual(JSON.parse(calls[0].body), { reason: 'Stopped from Strapi' });
+});
+
+test('the connect code is redeemed with no key, as a form with the PKCE verifier', async () => {
+  const calls = vocalstack({ 'POST /v1/connect/token': () => ({ body: { access_token: 'vs_key_new', account: { name: 'Acme studio' }, key_id: ACME.id, reach: 'account', scope: 'read write', token_type: 'api_key', workspace: ACME } }) });
+  const { controller, state } = strapiWith({ oneClickConnect: true });
+  const c = ctx({ query: { code: 'abc', state: await started(controller) } });
+  await controller.callback(c);
+  assert.match(c.body, /Connected to the VocalStack workspace Acme studio\./);
+  assert.equal(state.stored.apiKey, 'vs_key_new');
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].auth, null);
+  assert.equal(calls[0].headers.get('content-type'), 'application/x-www-form-urlencoded');
+  const form = new URLSearchParams(calls[0].body);
+  assert.equal(form.get('grant_type'), 'authorization_code');
+  assert.equal(form.get('code'), 'abc');
+  assert.match(form.get('code_verifier'), /^[A-Za-z0-9._~-]{43,128}$/);
+  assert.match(form.get('redirect_uri'), /^https:\/\/cms\.example\.com\//);
 });

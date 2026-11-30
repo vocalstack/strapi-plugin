@@ -1,7 +1,8 @@
 # Publishes the package to npm when main carries a version npm does not have yet:
 # bump `version` in package.json, push to main, and this tags v<version>, publishes
 # it and makes the GitHub release. A published GitHub release (tag v<version>) or a
-# manual run publishes too, and a version already on npm is skipped.
+# manual run publishes too, and a version already on npm is skipped. Nothing is published
+# unless the unit tests and the basic-project test (e2e/run.sh, on the fake VocalStack) pass.
 # npm trusts this repository, this workflow and the `npm` environment (trusted
 # publishing), so there is no token. A prerelease version (0.3.0-beta.1) goes to
 # the `next` dist-tag, everything else to `latest`.
@@ -54,6 +55,8 @@ jobs:
         run: |
           npm ci
           npm test
+          npx playwright install --with-deps chromium
+          e2e/run.sh
       - name: npm publish
         if: steps.v.outputs.publish == 'true'
         run: |

@@ -1,7 +1,10 @@
 /**
- * The handful of VocalStack API calls the plugin needs, on plain fetch (the
- * SDK is not on npm yet). Contract: https://api.vocalstack.com/v1/openapi.json
+ * The handful of VocalStack API calls the plugin needs, made through the VocalStack JS SDK
+ * (`@vocalstack/js-sdk`). This adapter keeps the plugin's own shapes and one error type.
+ * Contract: https://api.vocalstack.com/v1/openapi.json
  */
+/** Lets VocalStack record transcriptions made here as origin `strapi`. */
+export declare const USER_AGENT = "VocalStack-Strapi/0.4.0";
 export declare const DEFAULT_API_URL = "https://api.vocalstack.com";
 export declare const DEFAULT_DASHBOARD_URL = "https://app.vocalstack.com";
 /** `stopped`: its owner stopped it before it was done (here, or in the VocalStack dashboard). */
@@ -48,6 +51,7 @@ export type Transcript = {
         text: string;
     }[];
 };
+export declare const UNAVAILABLE = "VocalStack is unavailable, try again shortly.";
 export declare class VocalStackAPIError extends Error {
     code: string;
     status: number;
@@ -56,8 +60,9 @@ export declare class VocalStackAPIError extends Error {
 export declare class VocalStackAPI {
     private apiKey;
     private baseURL;
+    private sdk;
     constructor(apiKey: string, baseURL?: string);
-    private request;
+    private call;
     me(): Promise<Record<string, unknown>>;
     transcribeURL(url: string, opts: {
         idempotencyKey: string;
@@ -70,9 +75,29 @@ export declare class VocalStackAPI {
         spokenLanguage?: string;
     }): Promise<Transcription>;
     job(transcriptionId: string): Promise<Job>;
-    /** Stop a job before it is done. Its state becomes `stopped`; what was transcribed so far stays in VocalStack. */
+    /** Stop a job before it is done. Its job fails with `stopped`; what was transcribed so far stays in VocalStack. */
     stop(transcriptionId: string, reason?: string): Promise<unknown>;
     transcript(transcriptionId: string): Promise<Transcript>;
 }
+export type ConnectToken = {
+    access_token: string;
+    account?: {
+        name?: string;
+    };
+    workspace?: unknown;
+};
+/**
+ * Redeems a one-click connect code for an API key (`POST /v1/connect/token`, sent with no key).
+ * A refusal answers why: VocalStack's own sentence, else the status, else `no answer`.
+ */
+export declare function connectToken(baseURL: string, input: {
+    code: string;
+    codeVerifier: string;
+    redirectUri: string;
+}): Promise<{
+    refused: number | string;
+} | {
+    token: ConnectToken;
+}>;
 /** A short label for the connected account, from whatever `/v1/me` carries (used when it names no workspace). */
 export declare function accountLabel(me: Record<string, unknown>): string | undefined;

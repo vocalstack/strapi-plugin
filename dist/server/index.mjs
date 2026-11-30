@@ -74,8 +74,11 @@ const schema = {
 const contentTypes = {
   transcript: { schema }
 };
+const VERSION = "0.4.0";
+const USER_AGENT = `VocalStack-Strapi/${VERSION}`;
 const DEFAULT_API_URL = "https://api.vocalstack.com";
 const DEFAULT_DASHBOARD_URL = "https://app.vocalstack.com";
+const UNAVAILABLE = "VocalStack is unavailable, try again shortly.";
 class VocalStackAPIError extends Error {
   constructor(status, code, message) {
     super(message);
@@ -83,52 +86,72 @@ class VocalStackAPIError extends Error {
     this.status = status;
   }
 }
+let loading;
+const sdk = () => loading ??= import("@vocalstack/js-sdk");
+const fetchAsPlugin = (input, init) => {
+  const headers = new Headers(init?.headers ?? (input instanceof Request ? input.headers : void 0));
+  headers.set("user-agent", USER_AGENT);
+  return globalThis.fetch(input, { ...init, headers });
+};
+async function client(baseURL, apiKey) {
+  const { VocalStack } = await sdk();
+  return new VocalStack({ apiKey, baseUrl: baseURL, fetch: fetchAsPlugin, maxRetries: 1 });
+}
+async function toAPIError(err) {
+  if (err instanceof VocalStackAPIError) return err;
+  const { VocalStackError } = await sdk();
+  if (err instanceof VocalStackError) {
+    if (err.status === void 0) return new VocalStackAPIError(503, "unavailable", UNAVAILABLE);
+    if (err.code === "internal" && err.message === `unexpected error (status ${err.status})`) return new VocalStackAPIError(err.status, "http_error", `VocalStack answered ${err.status}`);
+    return new VocalStackAPIError(err.status, err.code, err.message);
+  }
+  return new VocalStackAPIError(500, "http_error", err instanceof Error ? err.message : String(err));
+}
 class VocalStackAPI {
   constructor(apiKey, baseURL = DEFAULT_API_URL) {
     this.apiKey = apiKey;
     this.baseURL = baseURL;
   }
-  async request(method, path2, body, headers = {}) {
-    const init = { headers: { accept: "application/json", authorization: `Bearer ${this.apiKey}`, ...headers }, method };
-    if (body instanceof FormData) init.body = body;
-    else if (body !== void 0) {
-      init.body = JSON.stringify(body);
-      init.headers["content-type"] = "application/json";
+  async call(run) {
+    try {
+      return await run(await (this.sdk ??= client(this.baseURL, this.apiKey)));
+    } catch (err) {
+      throw await toAPIError(err);
     }
-    const res = await fetch(`${this.baseURL}${path2}`, init);
-    const data = await res.json().catch(() => void 0);
-    if (!res.ok) {
-      const err = data?.error ?? data;
-      throw new VocalStackAPIError(res.status, err?.code ?? "http_error", err?.message ?? `VocalStack answered ${res.status}`);
-    }
-    return data;
   }
   me() {
-    return this.request("GET", "/v1/me");
+    return this.call((sdk2) => sdk2.me.get());
   }
   transcribeURL(url, opts) {
-    return this.request(
-      "POST",
-      "/v1/transcriptions",
-      { name: opts.name, settings: opts.spokenLanguage ? { spokenLanguage: opts.spokenLanguage } : void 0, url },
-      { "idempotency-key": opts.idempotencyKey }
+    return this.call(
+      (sdk2) => sdk2.transcriptions.create({ name: opts.name, settings: opts.spokenLanguage ? { spokenLanguage: opts.spokenLanguage } : void 0, url }, { idempotencyKey: opts.idempotencyKey })
     );
   }
   transcribeFile(file, fileName, opts) {
-    const form = new FormData();
-    form.append("options", JSON.stringify({ name: opts.name, settings: opts.spokenLanguage ? { spokenLanguage: opts.spokenLanguage } : void 0 }));
-    form.append("file", file, fileName);
-    return this.request("POST", "/v1/transcriptions", form, { "idempotency-key": opts.idempotencyKey });
+    return this.call(
+      (sdk2) => sdk2.transcriptions.create({ file, fileName, name: opts.name, settings: opts.spokenLanguage ? { spokenLanguage: opts.spokenLanguage } : void 0 }, { idempotencyKey: opts.idempotencyKey })
+    );
   }
   job(transcriptionId) {
-    return this.request("GET", `/v1/transcriptions/${encodeURIComponent(transcriptionId)}/job`);
+    return this.call((sdk2) => sdk2.transcriptions.job(transcriptionId));
   }
-  /** Stop a job before it is done. Its state becomes `stopped`; what was transcribed so far stays in VocalStack. */
+  /** Stop a job before it is done. Its job fails with `stopped`; what was transcribed so far stays in VocalStack. */
   stop(transcriptionId, reason) {
-    return this.request("POST", `/v1/transcriptions/${encodeURIComponent(transcriptionId)}/stop`, { reason: reason ?? null });
+    return this.call((sdk2) => sdk2.transcriptions.stop(transcriptionId, reason));
   }
   transcript(transcriptionId) {
-    return this.request("GET", `/v1/transcriptions/${encodeURIComponent(transcriptionId)}/transcript`);
+    return this.call((sdk2) => sdk2.transcriptions.transcript(transcriptionId));
+  }
+}
+async function connectToken(baseURL, input) {
+  try {
+    const token = await (await client(baseURL)).connect.token(input) ?? {};
+    return token.access_token ? { token } : { refused: 200 };
+  } catch (err) {
+    const { VocalStackError } = await sdk();
+    if (!(err instanceof VocalStackError) || err.status === void 0) return { refused: "no answer" };
+    const oauth = err.status === 400 && ["invalid_grant", "invalid_request", "unsupported_grant_type"].includes(err.code);
+    return { refused: oauth ? err.message : err.status };
   }
 }
 function accountLabel(me) {
@@ -316,7 +339,7 @@ const transcriber = ({ strapi }) => {
     async start(fileOrId, origin) {
       const file = typeof fileOrId === "number" ? await self.file(fileOrId) : fileOrId;
       if (!file.mime?.startsWith("audio/")) throw new RouteError(400, "Only audio files can be transcribed.");
-      const client = await api();
+      const client2 = await api();
       const current = await self.get(file.id);
       if (current.status === "processing") return { status: "processing", transcript: current };
       const options2 = settings2().options();
@@ -325,7 +348,7 @@ const transcriber = ({ strapi }) => {
       const name = file.name || `file ${file.id}`;
       const call = { idempotencyKey: `strapi:file:${file.id}:${randomUUID()}`, name, spokenLanguage: options2.spokenLanguage };
       try {
-        const tx = isPublicURL(url) ? await client.transcribeURL(url, call) : await client.transcribeFile(await fetchFile(strapi, file, url), file.name || decodeURIComponent(new URL(url).pathname.split("/").pop() || "audio"), call);
+        const tx = isPublicURL(url) ? await client2.transcribeURL(url, call) : await client2.transcribeFile(await fetchFile(strapi, file, url), file.name || decodeURIComponent(new URL(url).pathname.split("/").pop() || "audio"), call);
         if (!tx.job) throw new Error("VocalStack did not start a job for this file.");
         const transcript = await self.save(file, { error: null, jobTranscriptionId: tx.id, status: "processing" });
         return { phase: tx.job.state, progress: 0, status: "processing", transcript };
@@ -348,24 +371,24 @@ const transcriber = ({ strapi }) => {
     /** Stop the job. The transcript goes back to how it was; VocalStack keeps what it transcribed so far. */
     async stop(fileId) {
       const file = await self.file(fileId);
-      const client = await api();
+      const client2 = await api();
       const current = await self.get(fileId);
       const { status } = current;
       const transcriptionId = jobOf(current);
       if (status !== "processing" || !transcriptionId) return { status: status ?? "idle", transcript: current };
       try {
-        await client.stop(transcriptionId, "Stopped from Strapi");
+        await client2.stop(transcriptionId, "Stopped from Strapi");
         return await self.restore(file, current);
       } catch (err) {
-        if (err instanceof VocalStackAPIError && err.status === 409) return self.checkJob(client, file, current, transcriptionId).catch(() => self.restore(file, current));
+        if (err instanceof VocalStackAPIError && err.status === 409) return self.checkJob(client2, file, current, transcriptionId).catch(() => self.restore(file, current));
         if (notFound(err)) return self.elsewhere(file);
         throw routeError(err);
       }
     },
     /** Where a job stands, saving the outcome once it is over: the whole transcript when done, the reason when it failed. */
-    async checkJob(client, file, current, transcriptionId) {
+    async checkJob(client2, file, current, transcriptionId) {
       try {
-        return await self.followJob(client, file, current, transcriptionId);
+        return await self.followJob(client2, file, current, transcriptionId);
       } catch (err) {
         if (notFound(err)) return self.elsewhere(file);
         throw err;
@@ -378,8 +401,8 @@ const transcriber = ({ strapi }) => {
     async elsewhere(file) {
       return { error: ELSEWHERE, status: "failed", transcript: await self.save(file, { error: ELSEWHERE, jobTranscriptionId: null, status: "failed" }) };
     },
-    async followJob(client, file, current, transcriptionId) {
-      const job = await client.job(transcriptionId);
+    async followJob(client2, file, current, transcriptionId) {
+      const job = await client2.job(transcriptionId);
       if (job.state === "stopped" || job.state === "failed" && job.errorCode === "stopped") return self.restore(file, current);
       if (job.state === "failed" || job.state === "cropping") {
         const error = job.state === "cropping" ? "VocalStack is waiting for a crop window; open the transcription in VocalStack." : job.error ?? "The transcription failed.";
@@ -392,7 +415,7 @@ const transcriber = ({ strapi }) => {
       }
       let saving = finishing.get(transcriptionId);
       if (!saving) {
-        saving = self.saveTranscript(client, file, transcriptionId);
+        saving = self.saveTranscript(client2, file, transcriptionId);
         finishing.set(transcriptionId, saving);
         void saving.catch(() => void 0).then(() => finishing.delete(transcriptionId));
       }
@@ -406,8 +429,8 @@ const transcriber = ({ strapi }) => {
       const status = current.transcript ? "done" : "idle";
       return { status, stopped: true, transcript: await self.save(file, { error: null, jobTranscriptionId: null, status }) };
     },
-    async saveTranscript(client, file, transcriptionId) {
-      const transcript = await client.transcript(transcriptionId);
+    async saveTranscript(client2, file, transcriptionId) {
+      const transcript = await client2.transcript(transcriptionId);
       const sentences = toSentences(transcript);
       const saved = await self.save(file, {
         error: null,
@@ -434,7 +457,7 @@ const transcriber = ({ strapi }) => {
     async pollAll() {
       const apiKey = await settings2().apiKey();
       if (!apiKey) return;
-      const client = new VocalStackAPI(apiKey, settings2().options().apiURL);
+      const client2 = new VocalStackAPI(apiKey, settings2().options().apiURL);
       const running = await transcripts().findMany({ filters: { status: { $eq: "processing" } }, limit: 100 });
       for (const row of running) {
         const current = pick(row);
@@ -442,7 +465,7 @@ const transcriber = ({ strapi }) => {
         if (!transcriptionId || !current.fileId) continue;
         try {
           const file = await strapi.db.query(FILE_UID).findOne({ where: { id: current.fileId } });
-          if (file) await self.checkJob(client, file, current, transcriptionId);
+          if (file) await self.checkJob(client2, file, current, transcriptionId);
         } catch (err) {
           strapi.log.debug(`[vocalstack] checking file ${current.fileId}: ${err.message}`);
         }
@@ -598,13 +621,9 @@ const controller = ({ strapi }) => {
       if (!matches || !fresh || !stored.connectVerifier) return page("This connect link has expired. Start again from the admin panel.", false);
       await settings2().write({ connectAdmin: null, connectExpiresAt: null, connectState: null, connectVerifier: null });
       if (query("error")) return page(query("error") === "access_denied" ? "Connection cancelled." : `VocalStack said: ${query("error_description") || query("error")}`, false);
-      const res = await fetch(`${options2.apiURL}/v1/connect/token`, {
-        body: new URLSearchParams({ code: query("code"), code_verifier: stored.connectVerifier, grant_type: "authorization_code", redirect_uri: callbackURL(ctx) }),
-        headers: { accept: "application/json", "content-type": "application/x-www-form-urlencoded" },
-        method: "POST"
-      }).catch(() => void 0);
-      const token = await res?.json().catch(() => ({})) ?? {};
-      if (!res?.ok || !token.access_token) return page(`VocalStack did not issue a key: ${token.error_description ?? res?.status ?? "no answer"}`, false);
+      const redeemed = await connectToken(options2.apiURL, { code: query("code"), codeVerifier: stored.connectVerifier, redirectUri: callbackURL(ctx) });
+      if ("refused" in redeemed) return page(`VocalStack did not issue a key: ${redeemed.refused}`, false);
+      const { token } = redeemed;
       const me = workspaceOf(token) ? {} : await new VocalStackAPI(token.access_token, options2.apiURL).me().catch(() => ({}));
       const workspace = workspaceOf(token) ?? workspaceOf(me) ?? null;
       const account = workspace?.name ?? token.account?.name ?? accountLabel(me) ?? null;

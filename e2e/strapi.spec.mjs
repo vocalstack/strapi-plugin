@@ -1,5 +1,5 @@
-// End-to-end test of the plugin in a real Strapi 5 admin, against a real VocalStack.
-// Plain Node + the playwright library (no test runner): `node e2e/strapi.spec.mjs`. See e2e/README.md.
+// End-to-end test of the plugin in a real Strapi 5 admin, against a VocalStack (a real one, or the fake of e2e/run.sh).
+// Plain Node + the playwright library (no test runner): `node e2e/strapi.spec.mjs`. e2e/run.sh sets everything up; see e2e/README.md.
 
 import { copyFile, mkdir, mkdtemp, readdir, rm } from 'node:fs/promises'
 import { createRequire } from 'node:module'
@@ -129,21 +129,27 @@ async function uploadThroughMediaLibrary(page, file) {
 async function createEpisode(page, title, fileName) {
   await page.goto(`${STRAPI_URL}/admin/content-manager/collection-types/api::episode.episode/create`)
   await page.locator('input[name=title]').fill(title)
-  await page.getByText(/click to add an asset/i).first().click()
+  const legacy = page.getByText(/click to add an asset/i).first() // the media field before 5.6x
+  const revamped = page.getByRole('button', { name: /^add asset$/i }).first() // the revamped one: Add asset → Browse library
+  await legacy.or(revamped).waitFor({ timeout: 30000 })
+  if (await revamped.isVisible()) {
+    await revamped.click()
+    await page.getByRole('menuitem', { exact: true, name: 'Browse library' }).click()
+  } else await legacy.click()
   const dialog = page.getByRole('dialog')
   await dialog.getByRole('tab', { name: /browse/i }).waitFor()
   // Search the library for this run's file, then tick it.
   const search = dialog.getByRole('button', { name: /search/i }).first()
   if (await search.isVisible().catch(() => false)) {
     await search.click()
-    const box = dialog.locator('input[name=search], input[type=search], [role=searchbox]').first()
+    const box = dialog.locator('input[name=search], input[type=search], [role=searchbox], input[placeholder*=earch]').first()
     await box.fill(fileName)
     await box.press('Enter')
   }
   const card = dialog.locator('article', { hasText: fileName }).first()
   await card.waitFor({ timeout: 30000 })
   await card.getByRole('checkbox').check()
-  await dialog.getByRole('button', { name: /^finish$/i }).click()
+  await dialog.getByRole('button', { name: /^(finish|confirm)$/i }).click()
   await dialog.waitFor({ state: 'hidden' })
   await page.getByRole('button', { name: /^save$/i }).click()
   await page.waitForURL((u) => !u.pathname.endsWith('/create'), { timeout: 30000 })

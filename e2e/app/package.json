@@ -1,0 +1,24 @@
+{
+  "name": "vocalstack-strapi-e2e-app",
+  "version": "0.0.0",
+  "private": true,
+  "description": "The basic Strapi 5 project e2e/run.sh installs the plugin into.",
+  "scripts": {
+    "build": "strapi build",
+    "start": "strapi start"
+  },
+  "dependencies": {
+    "@strapi/strapi": "5.64.0",
+    "better-sqlite3": "12.11.1",
+    "react": "18.3.1",
+    "react-dom": "18.3.1",
+    "react-router-dom": "6.30.3",
+    "styled-components": "6.1.19"
+  },
+  "strapi": {
+    "telemetryDisabled": true
+  },
+  "engines": {
+    "node": ">=22"
+  }
+}

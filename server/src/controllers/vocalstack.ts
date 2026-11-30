@@ -5,7 +5,7 @@ import { createHash, randomBytes, timingSafeEqual } from 'node:crypto'
 import type { SettingsService } from '../services/settings'
 import type { TranscriberService } from '../services/transcriber'
 
-import { accountLabel, VocalStackAPI, VocalStackAPIError } from '../lib/api'
+import { accountLabel, connectToken, VocalStackAPI, VocalStackAPIError } from '../lib/api'
 import { serverBase } from '../lib/fileSource'
 import { type ConnectionResponse, FILE_UID, PLUGIN_ID, type UploadFile, type Workspace } from '../lib/types'
 import { workspaceIcon, workspaceOf } from '../lib/workspace'
@@ -194,13 +194,9 @@ const controller = ({ strapi }: { strapi: Core.Strapi }) => {
       await settings().write({ connectAdmin: null, connectExpiresAt: null, connectState: null, connectVerifier: null })
       if (query('error')) return page(query('error') === 'access_denied' ? 'Connection cancelled.' : `VocalStack said: ${query('error_description') || query('error')}`, false)
 
-      const res = await fetch(`${options.apiURL}/v1/connect/token`, {
-        body: new URLSearchParams({ code: query('code'), code_verifier: stored.connectVerifier, grant_type: 'authorization_code', redirect_uri: callbackURL(ctx) }),
-        headers: { accept: 'application/json', 'content-type': 'application/x-www-form-urlencoded' },
-        method: 'POST',
-      }).catch(() => undefined)
-      const token = ((await res?.json().catch(() => ({}))) ?? {}) as { access_token?: string; account?: { name?: string }; error_description?: string; workspace?: unknown }
-      if (!res?.ok || !token.access_token) return page(`VocalStack did not issue a key: ${token.error_description ?? res?.status ?? 'no answer'}`, false)
+      const redeemed = await connectToken(options.apiURL, { code: query('code'), codeVerifier: stored.connectVerifier, redirectUri: callbackURL(ctx) })
+      if ('refused' in redeemed) return page(`VocalStack did not issue a key: ${redeemed.refused}`, false)
+      const { token } = redeemed
 
       // An older API names no workspace on the token; ask /v1/me, then fall back to the account's name.
       const me = workspaceOf(token) ? {} : await new VocalStackAPI(token.access_token, options.apiURL).me().catch(() => ({}))

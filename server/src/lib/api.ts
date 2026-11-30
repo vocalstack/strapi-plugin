@@ -1,7 +1,15 @@
 /**
- * The handful of VocalStack API calls the plugin needs, on plain fetch (the
- * SDK is not on npm yet). Contract: https://api.vocalstack.com/v1/openapi.json
+ * The handful of VocalStack API calls the plugin needs, made through the VocalStack JS SDK
+ * (`@vocalstack/js-sdk`). This adapter keeps the plugin's own shapes and one error type.
+ * Contract: https://api.vocalstack.com/v1/openapi.json
  */
+
+import type { VocalStack } from '@vocalstack/js-sdk'
+
+import { VERSION } from './version'
+
+/** Lets VocalStack record transcriptions made here as origin `strapi`. */
+export const USER_AGENT = `VocalStack-Strapi/${VERSION}`
 
 export const DEFAULT_API_URL = 'https://api.vocalstack.com'
 export const DEFAULT_DASHBOARD_URL = 'https://app.vocalstack.com'
@@ -38,6 +46,8 @@ export type Transcript = {
   }[]
 }
 
+export const UNAVAILABLE = 'VocalStack is unavailable, try again shortly.'
+
 export class VocalStackAPIError extends Error {
   code: string
   status: number
@@ -48,59 +58,98 @@ export class VocalStackAPIError extends Error {
   }
 }
 
+type SDK = typeof import('@vocalstack/js-sdk')
+let loading: Promise<SDK> | undefined
+/** The SDK is an ES module and Strapi loads plugins with require(), so it is imported on first use. */
+const sdk = () => (loading ??= import('@vocalstack/js-sdk'))
+
+/** Every request says which plugin it comes from. */
+const fetchAsPlugin: typeof fetch = (input, init) => {
+  const headers = new Headers(init?.headers ?? (input instanceof Request ? input.headers : undefined))
+  headers.set('user-agent', USER_AGENT)
+  return globalThis.fetch(input, { ...init, headers })
+}
+
+async function client(baseURL: string, apiKey?: string): Promise<VocalStack> {
+  const { VocalStack } = await sdk()
+  // One retry of a busy or restarting API; the admin and the server's poller ask again anyway.
+  return new VocalStack({ apiKey, baseUrl: baseURL, fetch: fetchAsPlugin, maxRetries: 1 })
+}
+
+/** One error type for every refusal; an API that cannot be reached is `unavailable`. */
+async function toAPIError(err: unknown): Promise<VocalStackAPIError> {
+  if (err instanceof VocalStackAPIError) return err
+  const { VocalStackError } = await sdk()
+  if (err instanceof VocalStackError) {
+    if (err.status === undefined) return new VocalStackAPIError(503, 'unavailable', UNAVAILABLE)
+    // An answer that is not VocalStack's error body (a proxy's page, an older API).
+    if (err.code === 'internal' && err.message === `unexpected error (status ${err.status})`) return new VocalStackAPIError(err.status, 'http_error', `VocalStack answered ${err.status}`)
+    return new VocalStackAPIError(err.status, err.code, err.message)
+  }
+  return new VocalStackAPIError(500, 'http_error', err instanceof Error ? err.message : String(err))
+}
+
 export class VocalStackAPI {
+  private sdk: Promise<VocalStack> | undefined
+
   constructor(
     private apiKey: string,
     private baseURL = DEFAULT_API_URL,
   ) {}
 
-  private async request<T>(method: string, path: string, body?: FormData | object, headers: Record<string, string> = {}): Promise<T> {
-    const init: RequestInit = { headers: { accept: 'application/json', authorization: `Bearer ${this.apiKey}`, ...headers }, method }
-    if (body instanceof FormData) init.body = body
-    else if (body !== undefined) {
-      init.body = JSON.stringify(body)
-      ;(init.headers as Record<string, string>)['content-type'] = 'application/json'
+  private async call<T>(run: (sdk: VocalStack) => Promise<unknown>): Promise<T> {
+    try {
+      return (await run(await (this.sdk ??= client(this.baseURL, this.apiKey)))) as T
+    } catch (err) {
+      throw await toAPIError(err)
     }
-    const res = await fetch(`${this.baseURL}${path}`, init)
-    const data = (await res.json().catch(() => undefined)) as Record<string, any> | undefined
-    if (!res.ok) {
-      const err = (data?.error ?? data) as { code?: string; message?: string } | undefined
-      throw new VocalStackAPIError(res.status, err?.code ?? 'http_error', err?.message ?? `VocalStack answered ${res.status}`)
-    }
-    return data as T
   }
 
   me() {
-    return this.request<Record<string, unknown>>('GET', '/v1/me')
+    return this.call<Record<string, unknown>>((sdk) => sdk.me.get())
   }
 
   transcribeURL(url: string, opts: { idempotencyKey: string; name: string; spokenLanguage?: string }) {
-    return this.request<Transcription>(
-      'POST',
-      '/v1/transcriptions',
-      { name: opts.name, settings: opts.spokenLanguage ? { spokenLanguage: opts.spokenLanguage } : undefined, url },
-      { 'idempotency-key': opts.idempotencyKey },
+    return this.call<Transcription>((sdk) =>
+      sdk.transcriptions.create({ name: opts.name, settings: opts.spokenLanguage ? { spokenLanguage: opts.spokenLanguage } : undefined, url } as never, { idempotencyKey: opts.idempotencyKey }),
     )
   }
 
   transcribeFile(file: Blob, fileName: string, opts: { idempotencyKey: string; name: string; spokenLanguage?: string }) {
-    const form = new FormData()
-    form.append('options', JSON.stringify({ name: opts.name, settings: opts.spokenLanguage ? { spokenLanguage: opts.spokenLanguage } : undefined }))
-    form.append('file', file, fileName)
-    return this.request<Transcription>('POST', '/v1/transcriptions', form, { 'idempotency-key': opts.idempotencyKey })
+    return this.call<Transcription>((sdk) =>
+      sdk.transcriptions.create({ file, fileName, name: opts.name, settings: opts.spokenLanguage ? { spokenLanguage: opts.spokenLanguage } : undefined } as never, { idempotencyKey: opts.idempotencyKey }),
+    )
   }
 
   job(transcriptionId: string) {
-    return this.request<Job>('GET', `/v1/transcriptions/${encodeURIComponent(transcriptionId)}/job`)
+    return this.call<Job>((sdk) => sdk.transcriptions.job(transcriptionId))
   }
 
-  /** Stop a job before it is done. Its state becomes `stopped`; what was transcribed so far stays in VocalStack. */
+  /** Stop a job before it is done. Its job fails with `stopped`; what was transcribed so far stays in VocalStack. */
   stop(transcriptionId: string, reason?: string) {
-    return this.request<unknown>('POST', `/v1/transcriptions/${encodeURIComponent(transcriptionId)}/stop`, { reason: reason ?? null })
+    return this.call<unknown>((sdk) => sdk.transcriptions.stop(transcriptionId, reason))
   }
 
   transcript(transcriptionId: string) {
-    return this.request<Transcript>('GET', `/v1/transcriptions/${encodeURIComponent(transcriptionId)}/transcript`)
+    return this.call<Transcript>((sdk) => sdk.transcriptions.transcript(transcriptionId))
+  }
+}
+
+export type ConnectToken = { access_token: string; account?: { name?: string }; workspace?: unknown }
+
+/**
+ * Redeems a one-click connect code for an API key (`POST /v1/connect/token`, sent with no key).
+ * A refusal answers why: VocalStack's own sentence, else the status, else `no answer`.
+ */
+export async function connectToken(baseURL: string, input: { code: string; codeVerifier: string; redirectUri: string }): Promise<{ refused: number | string } | { token: ConnectToken }> {
+  try {
+    const token = ((await (await client(baseURL)).connect.token(input)) ?? {}) as Partial<ConnectToken>
+    return token.access_token ? { token: token as ConnectToken } : { refused: 200 }
+  } catch (err) {
+    const { VocalStackError } = await sdk()
+    if (!(err instanceof VocalStackError) || err.status === undefined) return { refused: 'no answer' }
+    const oauth = err.status === 400 && ['invalid_grant', 'invalid_request', 'unsupported_grant_type'].includes(err.code)
+    return { refused: oauth ? err.message : err.status }
   }
 }
 
