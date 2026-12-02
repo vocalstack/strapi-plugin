@@ -207,7 +207,10 @@ const controller = ({ strapi }: { strapi: Core.Strapi }) => {
     },
 
     transcribe: route(async (ctx) => {
-      const result = await transcriber().start(fileId(ctx), ctx.request.origin)
+      const body = (ctx.request.body ?? {}) as { documentId?: unknown; model?: unknown }
+      // The entry whose panel the Transcribe was clicked in: its fields give the metadata and tags.
+      const from = typeof body.model === 'string' && typeof body.documentId === 'string' && body.model && body.documentId ? { documentId: body.documentId, model: body.model } : undefined
+      const result = await transcriber().start(fileId(ctx), ctx.request.origin, from)
       ctx.status = result.status === 'processing' && result.progress === 0 ? 202 : 200
       ctx.body = result
     }),

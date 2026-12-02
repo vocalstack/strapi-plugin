@@ -24,7 +24,7 @@ export function audioFiles(value: unknown, found = new Map<number, AudioFile>(),
   return [...found.values()]
 }
 
-const PanelContent = ({ connection, connect, connecting, files }: { connect: () => Promise<void>; connecting: boolean; connection: ConnectionResponse; files: AudioFile[] }) => (
+const PanelContent = ({ connection, connect, connecting, entry, files }: { connect: () => Promise<void>; connecting: boolean; connection: ConnectionResponse; entry?: { documentId: string; model: string }; files: AudioFile[] }) => (
   <Flex alignItems="stretch" direction="column" gap={4} width="100%">
     {!connection.connected ? (
       connection.oneClickConnect ? (
@@ -39,7 +39,7 @@ const PanelContent = ({ connection, connect, connecting, files }: { connect: () 
         </LinkButton>
       )
     ) : (
-      files.map((file) => <FileTranscriber file={file} key={file.id} showName={files.length > 1} />)
+      files.map((file) => <FileTranscriber entry={entry} file={file} key={file.id} showName={files.length > 1} />)
     )}
   </Flex>
 )
@@ -48,7 +48,7 @@ const PanelContent = ({ connection, connect, connecting, files }: { connect: () 
  * The Content Manager side panel: Transcribe for each audio file the entry holds. Hidden on
  * entries with no audio, for admins without the Transcribe permission, and when `enabled: false`.
  */
-export const TranscribePanel: PanelComponent = ({ document }) => {
+export const TranscribePanel: PanelComponent = ({ document, documentId, model }) => {
   const { allowedActions, isLoading } = useRBAC({ transcribe: PERMISSIONS.transcribe })
   const { connect, connecting, connection } = useConnection()
   const files = audioFiles(document)
@@ -58,7 +58,7 @@ export const TranscribePanel: PanelComponent = ({ document }) => {
     title: 'VocalStack',
     content: (
       <Flex alignItems="stretch" direction="column" gap={3} width="100%">
-        <PanelContent connect={connect} connecting={connecting} connection={connection} files={files} />
+        <PanelContent connect={connect} connecting={connecting} connection={connection} entry={documentId && model ? { documentId, model } : undefined} files={files} />
         {connection.connected && (
           <Typography textColor="neutral600" variant="pi">
             A file added since the last save shows here once the entry is saved.

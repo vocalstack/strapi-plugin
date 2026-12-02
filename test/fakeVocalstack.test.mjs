@@ -5,7 +5,7 @@ import { after, before, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 
-import { ApiErrorBodySchema, TranscriptionJobSchema, TranscriptionSchema, TranscriptSnapshotSchema } from '@vocalstack/contract';
+import { ApiErrorBodySchema, MetadataFieldListSchema, TagListSchema, TagSchema, TranscriptionJobSchema, TranscriptionSchema, TranscriptSnapshotSchema } from '@vocalstack/contract';
 import { VocalStack, VocalStackError } from '@vocalstack/js-sdk';
 
 import { startFake } from '../e2e/fake-vocalstack.mjs';
@@ -107,4 +107,31 @@ test('an unknown transcription is 404; a connect code is never redeemed', async 
   assert.equal(err.code, 'invalid_grant');
   const oauth = await fetch(`${fake.url}/v1/connect/token`, { body: new URLSearchParams({ code: 'abc' }), method: 'POST' });
   holds(answerOf('/v1/connect/token', 'post', '400'), await oauth.json(), 'token error');
+});
+
+test('metadata and tags: created with metadata, merged by update (null clears), externalId unique, tags made and put on by id', async () => {
+  const a = await sdk.transcriptions.create({ metadata: { custom: { host: 'Ana' }, episode: 12, externalId: 'doc-1', recordedAt: '2026-11-30' }, name: 'A', url: 'https://cdn.example.com/a.mp3' });
+  TranscriptionSchema.parse(a);
+  assert.deepEqual(a.metadata, { custom: { host: 'Ana' }, episode: 12, externalId: 'doc-1', recordedAt: '2026-11-30' });
+  const clash = await refused(() => sdk.transcriptions.create({ metadata: { externalId: 'doc-1' }, url: 'https://cdn.example.com/b.mp3' }));
+  assert.equal(clash.status, 409);
+  assert.equal(clash.code, 'conflict');
+
+  const updated = await sdk.transcriptions.update(a.id, { metadata: { custom: { host: null }, episode: null, location: 'Cluj' } });
+  TranscriptionSchema.parse(updated);
+  assert.deepEqual(updated.metadata, { externalId: 'doc-1', location: 'Cluj', recordedAt: '2026-11-30' });
+
+  const tag = await sdk.tags.create({ name: 'Sermons' });
+  TagSchema.parse(tag);
+  assert.equal((await refused(() => sdk.tags.create({ name: 'sermons' }))).status, 409);
+  TagSchema.parse(await sdk.tags.tagTranscriptions(tag.id, { add: [a.id] }));
+  assert.deepEqual((await sdk.transcriptions.get(a.id)).tags.map((t) => t.name), ['Sermons']);
+  TagListSchema.parse(await fetch(`${fake.url}/v1/tags`, { headers: { authorization: `Bearer ${KEY}` } }).then((r) => r.json()));
+  await sdk.tags.tagTranscriptions(tag.id, { remove: [a.id] });
+  assert.deepEqual((await sdk.transcriptions.get(a.id)).tags, []);
+
+  const fields = await fetch(`${fake.url}/v1/metadata-fields`, { headers: { authorization: `Bearer ${KEY}` } }).then((r) => r.json());
+  MetadataFieldListSchema.parse(fields);
+  assert.ok(fields.fields.some((f) => f.key === 'host' && !f.system));
+  assert.equal((await sdk.metadataFields.list()).filter((f) => f.system).length, 8);
 });

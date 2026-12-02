@@ -1,5 +1,7 @@
 import type { Core } from '@strapi/strapi'
 
+import type { MetadataMapping } from './metadata'
+
 export const PLUGIN_ID = 'vocalstack'
 export const TRANSCRIPT_UID = 'plugin::vocalstack.transcript'
 export const FILE_UID = 'plugin::upload.file'
@@ -29,6 +31,14 @@ export type VocalStackPluginOptions = {
    * Authenticate there). Needs the dashboard's /connect flow; until then, paste a key.
    */
   oneClickConnect?: boolean
+  /**
+   * VocalStack metadata and tags from a content type's fields, by its uid: a transcription
+   * started from an entry's panel is created with them, and saving the entry sends them again
+   * when they changed. `externalId` is the entry's documentId unless mapped (or `false`).
+   *
+   *   metadata: { 'api::episode.episode': { fields: { recordedAt: 'airDate', 'custom.host': 'host.name' }, tags: 'topics' } }
+   */
+  metadata?: Record<string, MetadataMapping>
   /** Default https://api.vocalstack.com */
   apiURL?: string
   /** Default https://app.vocalstack.com */
@@ -64,6 +74,15 @@ export type TranscriptData = {
   /** The transcription the saved `transcript` came from. */
   transcriptionId?: null | string
   transcribedAt?: null | string
+  /** The content entry whose fields give the transcription its metadata and tags (the `metadata` option). */
+  entryModel?: null | string
+  entryDocumentId?: null | string
+  /** The transcription's metadata, as VocalStack last answered it. */
+  metadata?: null | Record<string, unknown>
+  /** The transcription's tags, by name, as VocalStack last answered them. */
+  tags?: null | string[]
+  /** Why the metadata or tags could not be sent at the last save; cleared once they are. */
+  metadataError?: null | string
 }
 
 /** [start, end, text], seconds. */

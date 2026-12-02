@@ -27,7 +27,13 @@ declare const _default: {
     "transcriptionId": { "type": "string" },
     "jobRecordingId": { "type": "string" },
     "jobTranscriptionId": { "type": "string" },
-    "transcribedAt": { "type": "datetime" }
+    "transcribedAt": { "type": "datetime" },
+    "entryModel": { "type": "string" },
+    "entryDocumentId": { "type": "string" },
+    "metadata": { "type": "json" },
+    "tags": { "type": "json" },
+    "metadataError": { "type": "text" },
+    "metadataSent": { "type": "json", "private": true }
   }
 }
 ;

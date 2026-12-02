@@ -66,6 +66,25 @@ declare const _default: {
                 transcribedAt: {
                     type: string;
                 };
+                entryModel: {
+                    type: string;
+                };
+                entryDocumentId: {
+                    type: string;
+                };
+                metadata: {
+                    type: string;
+                };
+                tags: {
+                    type: string;
+                };
+                metadataError: {
+                    type: string;
+                };
+                metadataSent: {
+                    type: string;
+                    private: boolean;
+                };
             };
         };
     };

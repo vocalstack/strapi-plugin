@@ -6,6 +6,8 @@
 
 import type { VocalStack } from '@vocalstack/js-sdk'
 
+import type { MetadataPatch } from './metadata'
+
 import { VERSION } from './version'
 
 /** Lets VocalStack record transcriptions made here as origin `strapi`. */
@@ -26,11 +28,21 @@ export type Job = {
   transcriptionId: string
 }
 
+/** A tag as a transcription lists it (`TagRef`). */
+export type TagRef = { color?: string; id: string; name: string }
+
+/** A transcription's metadata as VocalStack holds it (`TranscriptionMetadata`). */
+export type TranscriptionMetadata = Record<string, unknown> & { custom?: Record<string, unknown> }
+
 export type Transcription = {
   id: string
   job?: Job | null
+  metadata?: TranscriptionMetadata
   name: string
+  tags?: TagRef[]
 }
+
+type CreateOptions = { idempotencyKey: string; metadata?: MetadataPatch; name: string; spokenLanguage?: string }
 
 export type Transcript = {
   lang?: null | string
@@ -111,16 +123,38 @@ export class VocalStackAPI {
     return this.call<Record<string, unknown>>((sdk) => sdk.me.get())
   }
 
-  transcribeURL(url: string, opts: { idempotencyKey: string; name: string; spokenLanguage?: string }) {
+  transcribeURL(url: string, opts: CreateOptions) {
     return this.call<Transcription>((sdk) =>
-      sdk.transcriptions.create({ name: opts.name, settings: createSettings(opts), url } as never, { idempotencyKey: opts.idempotencyKey }),
+      sdk.transcriptions.create({ metadata: opts.metadata, name: opts.name, settings: createSettings(opts), url } as never, { idempotencyKey: opts.idempotencyKey }),
     )
   }
 
-  transcribeFile(file: Blob, fileName: string, opts: { idempotencyKey: string; name: string; spokenLanguage?: string }) {
+  transcribeFile(file: Blob, fileName: string, opts: CreateOptions) {
     return this.call<Transcription>((sdk) =>
-      sdk.transcriptions.create({ file, fileName, name: opts.name, settings: createSettings(opts) } as never, { idempotencyKey: opts.idempotencyKey }),
+      sdk.transcriptions.create({ file, fileName, metadata: opts.metadata, name: opts.name, settings: createSettings(opts) } as never, { idempotencyKey: opts.idempotencyKey }),
     )
+  }
+
+  get(transcriptionId: string) {
+    return this.call<Transcription>((sdk) => sdk.transcriptions.get(transcriptionId))
+  }
+
+  /** Only the metadata keys given change; null clears one. */
+  updateMetadata(transcriptionId: string, metadata: MetadataPatch) {
+    return this.call<Transcription>((sdk) => sdk.transcriptions.update(transcriptionId, { metadata } as never))
+  }
+
+  tags() {
+    return this.call<TagRef[]>((sdk) => sdk.tags.list())
+  }
+
+  createTag(name: string) {
+    return this.call<TagRef>((sdk) => sdk.tags.create({ name }))
+  }
+
+  /** Put one tag on, or take it off, these transcriptions. */
+  tagTranscriptions(tagId: string, change: { add?: string[]; remove?: string[] }) {
+    return this.call<TagRef>((sdk) => sdk.tags.tagTranscriptions(tagId, { add: change.add ?? [], remove: change.remove ?? [] }))
   }
 
   job(transcriptionId: string) {

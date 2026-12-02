@@ -1,7 +1,12 @@
 // A stand-in VocalStack for e2e/run.sh: only the endpoints the plugin calls, answered in the
 // shapes of VocalStack's contract (https://api.vocalstack.com/v1/openapi.json: `Transcription`,
-// `TranscriptionJob`, `TranscriptSnapshot`, `ApiErrorBody`, the answers of /v1/me and
-// /v1/connect/token). Node built-ins only.
+// `TranscriptionJob`, `TranscriptSnapshot`, `ApiErrorBody`, `Tag`, `MetadataField`, the answers
+// of /v1/me and /v1/connect/token). Node built-ins only.
+//
+// Metadata: kept as sent on create and PATCH /v1/transcriptions/{id} (a partial merge, null
+// clears); an externalId another transcription has is 409 `conflict`. Tags: GET/POST /v1/tags
+// (names unique however cased) and POST /v1/tags/{id}/transcriptions; GET /v1/metadata-fields
+// lists the eight system fields and every custom key written.
 //
 //   PORT=4621 FAKE_KEY=vs_key_… node e2e/fake-vocalstack.mjs
 //
@@ -33,6 +38,45 @@ const AUDIO_S = 9.48
 /** id → { createdAt, id, idempotencyKey, name, reads, source, startedAt, stoppedAt } */
 const transcriptions = new Map()
 const byIdempotencyKey = new Map()
+/** id → `Tag` */
+const tags = new Map()
+/** custom key → `MetadataField` */
+const customFields = new Map()
+const SYSTEM_FIELDS = [['recordedAt', 'Recorded', 'datetime'], ['location', 'Location', 'text'], ['event', 'Event', 'text'], ['description', 'Description', 'long_text'], ['externalId', 'External id', 'text'], ['externalUrl', 'External link', 'link'], ['episode', 'Episode', 'number'], ['license', 'License', 'text']]
+const COLORS = ['coral', 'amber', 'lime', 'green', 'teal', 'blue', 'violet', 'pink']
+
+/** Merges a `MetadataPatch` into a transcription's metadata; answers the refusal, if any. */
+function applyMetadata(t, patch) {
+  if (patch === undefined || patch === null) return
+  if (typeof patch !== 'object' || Array.isArray(patch)) return [400, 'invalid_options', 'metadata is an object.']
+  if (patch.externalId) {
+    const other = [...transcriptions.values()].find((o) => o !== t && o.metadata.externalId === patch.externalId)
+    if (other) return [409, 'conflict', `Another transcription already has the external id ${patch.externalId}.`]
+  }
+  if (patch.episode !== undefined && patch.episode !== null && typeof patch.episode !== 'number') return [400, 'invalid_options', 'episode is a number.']
+  const empty = (v) => v === null || v === '' || (Array.isArray(v) && !v.length)
+  for (const [k, v] of Object.entries(patch)) {
+    if (k === 'custom') {
+      const custom = { ...(t.metadata.custom ?? {}) }
+      for (const [ck, cv] of Object.entries(v ?? {})) {
+        if (empty(cv)) delete custom[ck]
+        else {
+          custom[ck] = cv
+          if (!customFields.has(ck.toLowerCase())) {
+            const type = Array.isArray(cv) ? 'multi_choice' : typeof cv === 'number' ? 'number' : typeof cv === 'boolean' ? 'boolean' : 'text'
+            customFields.set(ck.toLowerCase(), { id: randomUUID(), key: ck, label: ck, options: Array.isArray(cv) ? cv : [], position: 100 + customFields.size, public: false, system: false, type })
+          }
+        }
+      }
+      if (Object.keys(custom).length) t.metadata.custom = custom
+      else delete t.metadata.custom
+    } else if (!SYSTEM_FIELDS.some(([key]) => key === k)) return [400, 'invalid_options', `metadata.${k} is not a metadata field.`]
+    else if (empty(v)) delete t.metadata[k]
+    else t.metadata[k] = v
+  }
+}
+
+const tagRef = ({ color, id, name }) => ({ color, id, name })
 
 const iso = (ms) => new Date(ms).toISOString()
 const round = (n) => Math.round(n * 100) / 100
@@ -143,8 +187,9 @@ function transcriptionOf(t) {
     source: { kind: 'mic' },
     spokenLanguage: t.spokenLanguage,
     startedAt: iso(t.startedAt),
+    metadata: structuredClone(t.metadata),
     state: job.state === 'done' ? 'finalized' : over ? 'ended' : 'processing',
-    tags: [],
+    tags: [...t.tags].map((id) => tags.get(id)).filter(Boolean).map(tagRef),
     updatedAt: iso(Date.now()),
   }
 }
@@ -211,7 +256,9 @@ async function create(req, res) {
 
   const now = Date.now()
   const id = randomUUID()
-  const t = { code: id.slice(0, 8), createdAt: now, id, name: options.name || source.name, reads: 0, source, spokenLanguage: options.settings?.spokenLanguage ?? null, startedAt: now, stoppedAt: null }
+  const t = { code: id.slice(0, 8), createdAt: now, id, metadata: {}, name: options.name || source.name, reads: 0, source, spokenLanguage: options.settings?.spokenLanguage ?? null, startedAt: now, stoppedAt: null, tags: new Set() }
+  const refused = applyMetadata(t, options.metadata)
+  if (refused) return refuse(res, ...refused)
   transcriptions.set(id, t)
   if (idempotencyKey) byIdempotencyKey.set(idempotencyKey, id)
   log(`created ${id} "${t.name}" from a ${source.kind}${source.bytes ? ` of ${source.bytes} bytes` : ''}, sent by ${req.headers['user-agent']}`)
@@ -241,6 +288,45 @@ const server = createServer(async (req, res) => {
       return send(res, 200, { apiKeyId: KEY_ID, displayName: WORKSPACE.name, principalId: PRINCIPAL, principals: [PRINCIPAL], reach: 'account', scopes: ['read', 'write'], staff: false, userId: null, workspace: WORKSPACE })
     }
     if (route === 'POST /v1/transcriptions') return await create(req, res)
+    if (route === 'GET /v1/metadata-fields') {
+      const system = SYSTEM_FIELDS.map(([key, label, type], i) => ({ id: key, key, label, options: [], position: i, public: false, system: true, type }))
+      return send(res, 200, { fields: [...system, ...customFields.values()] })
+    }
+    if (route === 'GET /v1/tags') return send(res, 200, { nextCursor: null, tags: [...tags.values()] })
+    if (route === 'POST /v1/tags') {
+      const { color, name } = JSON.parse((await bodyOf(req)).toString() || '{}')
+      const clean = typeof name === 'string' ? name.trim() : ''
+      if (!clean || clean.length > 40) return refuse(res, 400, 'invalid_options', 'A tag name is 1 to 40 characters.')
+      if ([...tags.values()].some((x) => x.name.toLowerCase() === clean.toLowerCase())) return refuse(res, 409, 'conflict', 'There is already a tag with this name.')
+      const tag = { color: color ?? COLORS[tags.size % COLORS.length], createdAt: iso(Date.now()), id: randomUUID(), name: clean }
+      tags.set(tag.id, tag)
+      log(`tag ${tag.name} made`)
+      return send(res, 201, tag)
+    }
+    const [, tagId] = pathname.match(/^\/v1\/tags\/([^/]+)\/transcriptions$/) ?? []
+    if (tagId && req.method === 'POST') {
+      const tag = tags.get(tagId)
+      const { add = [], remove = [] } = JSON.parse((await bodyOf(req)).toString() || '{}')
+      if (!tag || [...add, ...remove].some((x) => !transcriptions.has(x))) return refuse(res, 404, 'not_found', 'There is no such tag or transcription.')
+      for (const x of add) transcriptions.get(x).tags.add(tagId)
+      for (const x of remove) transcriptions.get(x).tags.delete(tagId)
+      log(`tag ${tag.name}: +${add.length} -${remove.length}`)
+      return send(res, 200, tag)
+    }
+    const [, txId] = pathname.match(/^\/v1\/transcriptions\/([^/]+)$/) ?? []
+    if (txId) {
+      const t = transcriptions.get(txId)
+      if (!t) return refuse(res, 404, 'not_found', 'There is no such transcription.')
+      if (req.method === 'GET') return send(res, 200, transcriptionOf(t))
+      if (req.method === 'PATCH') {
+        const body = JSON.parse((await bodyOf(req)).toString() || '{}')
+        const refused = applyMetadata(t, body.metadata)
+        if (refused) return refuse(res, ...refused)
+        if (typeof body.name === 'string' && body.name.trim()) t.name = body.name.trim()
+        log(`updated ${txId}: ${JSON.stringify(body)}`)
+        return send(res, 200, transcriptionOf(t))
+      }
+    }
 
     const [, id, action] = pathname.match(/^\/v1\/transcriptions\/([^/]+)\/(job|stop|transcript)$/) ?? []
     const t = transcriptions.get(id)

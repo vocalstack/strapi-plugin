@@ -33,7 +33,8 @@ Super Admins can use everything. For other roles, tick **Settings → Roles → 
 - **A Transcript collection type** (`plugin::vocalstack.transcript`), one entry per transcribed file, listed under **Content Manager → Transcript**:
   - `transcript`: text you can edit; paragraphs break on a speaker change or a pause.
   - `sentences`: `[{ start, end, speaker, text }]` in seconds.
-  - `file` (the media), `fileId`, `fileName`, `status` (`idle`, `processing`, `done`, `failed`), `language`, `error`, `transcriptionId` (the VocalStack transcription the saved transcript came from), `jobTranscriptionId` (the running job's, while `processing`) and `transcribedAt`. `recordingId` and `jobRecordingId` are left from versions before 0.3.0: VocalStack's API no longer has recordings, so the plugin no longer reads them and clears them the next time it saves the entry.
+  - `file` (the media), `fileId`, `fileName`, `status` (`idle`, `processing`, `done`, `failed`), `language`, `error`, `transcriptionId` (the VocalStack transcription the saved transcript came from), `jobTranscriptionId` (the running job's, while `processing`) and `transcribedAt`.
+  - `metadata` and `tags`: the transcription's metadata and tag names as VocalStack last answered them; `entryModel` and `entryDocumentId`: the entry they come from; `metadataError`: why the last save's metadata or tags were refused (cleared once they are taken). See [Metadata and tags](#metadata-and-tags). `recordingId` and `jobRecordingId` are left from versions before 0.3.0: VocalStack's API no longer has recordings, so the plugin no longer reads them and clears them the next time it saves the entry.
   - It is deleted with its file.
 - **Admin routes** (signed with the admin's token): `POST /vocalstack/transcribe/:fileId`, `POST /vocalstack/stop/:fileId`, `GET /vocalstack/status/:fileId`, `GET /vocalstack/files`, `GET /vocalstack/connection` (`{ connected, source, account, workspace: { id, name, personal, iconUrl } }`; `?check=1` asks VocalStack for the workspace again and gives its icon as a `data:` URL, which Strapi's default content security policy allows), and the connect routes below.
 
@@ -77,10 +78,45 @@ GET /api/vocalstack/transcripts?filters[fileId][$eq]=12&fields[0]=transcript&fie
 | `fileURL` | the file's `url`, made absolute | `({ file, strapi }) => string`: the address VocalStack fetches. Point it at your CDN or bucket's public URL. |
 | `autoTranscribe` | `false` | Transcribe every audio file as it is uploaded to the Media Library. |
 | `oneClickConnect` | `false` | Show **Connect VocalStack**, and **Change** beside the connected workspace (see below). |
+| `metadata` | none | VocalStack metadata and tags from your content types' fields: see [Metadata and tags](#metadata-and-tags). |
 | `apiURL` / `dashboardURL` | `https://api.vocalstack.com` / `https://app.vocalstack.com` | |
 | `enabled` | `true` | `false` keeps the Transcript type and its entries but removes the panel and turns the routes off. (Strapi's own `vocalstack: { enabled: false }` removes the plugin altogether.) |
 
 **How the audio reaches VocalStack.** If the file has a public address, VocalStack fetches it (`POST /v1/transcriptions { url }`); with a private upload provider (a private bucket) that is a signed link. Otherwise (localhost, a private network) the plugin uploads the bytes, read from `public/uploads` for the local provider. Either way the job runs on VocalStack: the admin polls every 3 s while the panel is open, and the server checks running jobs every 10 s, so a transcript lands even with nobody watching. The account is billed per second, with a 5-minute minimum per transcription.
+
+## Metadata and tags
+
+VocalStack transcriptions carry metadata (eight typed fields: `recordedAt`, `location`, `event`, `description`, `externalId`, `externalUrl`, `episode`, `license`, plus your workspace's own fields under `custom`) and tags, which you can search and filter by in VocalStack. The `metadata` option fills them from the entry the audio belongs to, per content type:
+
+```ts
+// config/plugins.ts
+export default ({ env }) => ({
+  vocalstack: {
+    config: {
+      metadata: {
+        'api::episode.episode': {
+          fields: {
+            event: 'title',            // VocalStack key: the entry's field
+            recordedAt: 'airDate',     // a date, datetime or text field; sent as YYYY-MM-DD or RFC 3339
+            episode: 'number',         // a number
+            description: 'summary',    // text, or rich text (blocks) as its plain text
+            'custom.host': 'host.name',   // a relation's field (dotted paths go through relations and components)
+            'custom.guests': 'guests',    // a to-many relation or a list: a list of names (multi_choice)
+          },
+          tags: 'topics',              // a list of strings, a relation (each item's name, title or label) or "a, comma, string"
+          // externalId: false,        // by default externalId is the entry's documentId
+        },
+      },
+    },
+  },
+})
+```
+
+- **Keys** are VocalStack's: the eight system keys, or `custom.<key>` (letters, digits and `_`). A custom key the workspace has no field for yet is made by VocalStack, typed by its first value. Values are the entry's fields by name, a dotted path for a relation's or a component's field; related entries and media read as their `name`, `title` or `label`.
+- **externalId** is the entry's `documentId` unless `fields` maps it (`<documentId>:<fileId>` when the entry holds more than one audio file), so your own id is on every transcription. `externalId: false` sends none. It is unique in a VocalStack workspace: **Transcribe again** moves it from the file's earlier transcription to the new one; if another transcription has it, Transcribe answers *Another transcription in the VocalStack workspace already has the external id …* and nothing is made.
+- **On Transcribe** in an entry's panel, the transcription is made with the entry's metadata, and its tags are put on it (each found in the workspace however it is cased, or made).
+- **On every save** of an entry of a mapped type (create, update, publish), after the save has answered: the transcriptions of its audio files get the metadata and tags again, only when they changed since the plugin last sent them. An emptied field clears only what the plugin had set (a value typed in VocalStack for a key the plugin never sent stays), and only tags the plugin had put on are taken off: tags added in VocalStack stay. A refusal never fails the save: it is kept on the Transcript as `metadataError`, shown in the panel, and tried again at the next save. A file transcribed from Settings or by `autoTranscribe` gets its entry's metadata at the entry's next save. A file used by several entries keeps the entry it was first linked to.
+- The panel, and the list in Settings → VocalStack, show each transcription's metadata and tags under its file.
 
 ## One-click connect (protocol)
 

@@ -1,5 +1,6 @@
 import { Core } from '@strapi/strapi';
-import { Transcript, VocalStackAPI } from '../lib/api';
+import { TagRef, Transcript, VocalStackAPI } from '../lib/api';
+import { MetadataPatch } from '../lib/metadata';
 import { StatusResponse, TranscriptData, TranscriptSentence, UploadFile } from '../lib/types';
 /** An error a route answers with its own status and code. */
 export declare class RouteError extends Error {
@@ -7,6 +8,11 @@ export declare class RouteError extends Error {
     code?: string;
     constructor(status: number, message: string, code?: string);
 }
+/** The content entry a transcription takes its metadata and tags from. */
+export type EntryRef = {
+    documentId: string;
+    model: string;
+};
 /** A transcript's sentences, each with its words. */
 export declare function toSentences(t: Pick<Transcript, 'segments' | 'sentences'>): TranscriptSentence[];
 /** A stored job that the connected key cannot see: the connection was changed to another workspace, or it was deleted. */
@@ -21,7 +27,7 @@ declare const transcriber: ({ strapi }: {
     /** Merge into the file's transcript entry, creating it on first use. */
     save(file: UploadFile, patch: TranscriptData): Promise<TranscriptData>;
     /** Start a job for this file on VocalStack. */
-    start(fileOrId: number | UploadFile, origin?: string): Promise<StatusResponse>;
+    start(fileOrId: number | UploadFile, origin?: string, from?: EntryRef): Promise<StatusResponse>;
     /** Where the file's transcript stands; while a job runs, asks VocalStack and saves the outcome once it is over. */
     status(fileId: number): Promise<StatusResponse>;
     /** Stop the job. The transcript goes back to how it was; VocalStack keeps what it transcribed so far. */
@@ -40,6 +46,30 @@ declare const transcriber: ({ strapi }: {
      */
     restore(file: UploadFile, current: TranscriptData): Promise<StatusResponse>;
     saveTranscript(client: VocalStackAPI, file: UploadFile, transcriptionId: string): Promise<StatusResponse>;
+    /** The metadata and tags an entry gives one of its files, from the `metadata` option; undefined when its type is not mapped or it is gone. */
+    wantedFor(ref: EntryRef, fileId: number): Promise<{
+        metadata: MetadataPatch;
+        tags: string[];
+    }>;
+    /** An entry with every media field and the relations its mapping reads. */
+    entry(ref: EntryRef): Promise<null | Record<string, unknown>>;
+    /**
+     * Tags by name onto a transcription: each found in the workspace however it is cased, or made.
+     * Answers the tags it has after, and why not when VocalStack refused.
+     */
+    applyTags(client: VocalStackAPI, transcriptionId: string, change: {
+        add: string[];
+        remove: string[];
+    }, current: TagRef[]): Promise<{
+        error?: string;
+        tags: string[];
+    }>;
+    /**
+     * After an entry of a mapped type is saved: its audio files' transcriptions get its metadata
+     * and tags again, when they changed since they were last sent. Never throws; a refusal is kept
+     * on the transcript (`metadataError`) and tried again at the next save.
+     */
+    syncEntry(model: string, documentId: string): Promise<void>;
     /** Statuses for several files at once (the Media Library list and the side panel). */
     many(fileIds: number[]): Promise<Record<number, TranscriptData>>;
     /**

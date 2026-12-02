@@ -266,6 +266,41 @@ async function main() {
         return `${check.words} words, language ${t.language}: ${JSON.stringify(t.transcript)}`
       })
 
+      if (VS_API_KEY && VS_API_URL) {
+        await step('metadata and tags: sent on Transcribe, sent again when the Episode is saved', async () => {
+          const vs = async (p) => {
+            const res = await fetch(`${VS_API_URL}${p}`, { headers: { authorization: `Bearer ${VS_API_KEY}` } })
+            if (!res.ok) throw new Error(`VocalStack GET ${p}: ${res.status}`)
+            return res.json()
+          }
+          const episode = (await rest(`/api/episodes/${documentId}`)).data
+          const first = await vs(`/v1/transcriptions/${firstTranscription}`)
+          assert(first.metadata?.externalId === documentId, `externalId is ${first.metadata?.externalId}, not the Episode's ${documentId}`)
+          assert(first.metadata?.event === episode.title, `event is ${first.metadata?.event}, not the title ${episode.title}`)
+          const title = `${episode.title} (renamed)`
+          const res = await fetch(`${STRAPI_URL}/api/episodes/${documentId}`, {
+            body: JSON.stringify({ data: { title, topics: 'E2E topic, Second topic' } }),
+            headers: { authorization: `Bearer ${API_TOKEN}`, 'content-type': 'application/json' },
+            method: 'PUT',
+          })
+          assert(res.ok, `PUT /api/episodes answered ${res.status}: ${await res.text()}`)
+          const after = await waitFor(async () => {
+            const t = await vs(`/v1/transcriptions/${firstTranscription}`)
+            return t.metadata?.event === title && t.tags?.length === 2 ? t : undefined
+          }, { message: 'the save did not reach VocalStack', timeout: 20000 })
+          const entry = await waitFor(async () => {
+            const t = await transcriptOf(file.id)
+            return t?.metadata?.event === title ? t : undefined
+          }, { message: 'the transcript entry did not get the new metadata', timeout: 20000 })
+          assert(!entry.metadataError, `metadataError: ${entry.metadataError}`)
+          await page.reload()
+          await page.getByText(`(renamed)`).first().waitFor({ timeout: 30000 })
+          await page.getByText(/E2E topic/).first().waitFor({ timeout: 30000 })
+          await shot(page, 'metadata')
+          return `event ${JSON.stringify(after.metadata.event)}, tags ${after.tags.map((t) => t.name).join(', ')}`
+        })
+      }
+
       await step('the transcript over REST (API token)', async () => {
         const list = await rest(`/api/vocalstack/transcripts?filters[fileId][$eq]=${file.id}&populate[file][fields][0]=name`)
         const t = list.data[0]

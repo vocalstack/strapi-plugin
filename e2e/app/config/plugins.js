@@ -6,6 +6,8 @@ module.exports = ({ env }) => ({
     config: {
       apiURL: env('VOCALSTACK_API_URL'),
       autoTranscribe: env.bool('VOCALSTACK_AUTO_TRANSCRIBE', false),
+      // The Episode's title is the transcription's event, its topics (a comma string) its tags; externalId is its documentId.
+      metadata: { 'api::episode.episode': { fields: { event: 'title' }, tags: 'topics' } },
     },
   },
 });

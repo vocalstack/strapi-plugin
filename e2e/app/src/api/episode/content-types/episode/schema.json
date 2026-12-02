@@ -13,6 +13,9 @@
     "title": {
       "type": "string"
     },
+    "topics": {
+      "type": "string"
+    },
     "audio": {
       "type": "media",
       "multiple": false,

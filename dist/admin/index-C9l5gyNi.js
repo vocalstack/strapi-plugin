@@ -78,7 +78,40 @@ const PHASES = {
   transcribing: "Transcribing"
 };
 const transcriptPath = (documentId) => `/content-manager/collection-types/plugin::vocalstack.transcript/${documentId}`;
-const FileTranscriber = ({ file, initial, showName }) => {
+const LABELS = {
+  description: "Description",
+  episode: "Episode",
+  event: "Event",
+  externalId: "External id",
+  externalUrl: "External URL",
+  license: "License",
+  location: "Location",
+  recordedAt: "Recorded"
+};
+const shown = (v) => Array.isArray(v) ? v.join(", ") : typeof v === "boolean" ? v ? "yes" : "no" : String(v);
+const MetadataList = ({ transcript }) => {
+  const meta = transcript?.metadata ?? {};
+  const rows = [
+    ...Object.entries(meta).filter(([k, v]) => k !== "custom" && v !== null && v !== void 0 && v !== "").map(([k, v]) => [LABELS[k] ?? k, shown(v)]),
+    ...Object.entries(meta.custom ?? {}).filter(([, v]) => v !== null && v !== void 0 && v !== "").map(([k, v]) => [k, shown(v)])
+  ];
+  const tags = transcript?.tags ?? [];
+  if (!rows.length && !tags.length && !transcript?.metadataError) return null;
+  return /* @__PURE__ */ jsxRuntime.jsxs(designSystem.Flex, { alignItems: "stretch", direction: "column", gap: 1, children: [
+    rows.map(([k, v]) => /* @__PURE__ */ jsxRuntime.jsxs(designSystem.Typography, { textColor: "neutral600", variant: "pi", children: [
+      /* @__PURE__ */ jsxRuntime.jsx(designSystem.Typography, { fontWeight: "semiBold", textColor: "neutral700", variant: "pi", children: k }),
+      " ",
+      v
+    ] }, k)),
+    tags.length > 0 && /* @__PURE__ */ jsxRuntime.jsxs(designSystem.Typography, { textColor: "neutral600", variant: "pi", children: [
+      /* @__PURE__ */ jsxRuntime.jsx(designSystem.Typography, { fontWeight: "semiBold", textColor: "neutral700", variant: "pi", children: "Tags" }),
+      " ",
+      tags.join(", ")
+    ] }),
+    transcript?.metadataError && /* @__PURE__ */ jsxRuntime.jsx(designSystem.Typography, { textColor: "danger600", variant: "pi", children: transcript.metadataError })
+  ] });
+};
+const FileTranscriber = ({ entry, file, initial, showName }) => {
   const { get, post } = admin.useFetchClient();
   const { toggleNotification } = admin.useNotification();
   const [transcript, setTranscript] = react.useState(initial ?? void 0);
@@ -154,7 +187,7 @@ const FileTranscriber = ({ file, initial, showName }) => {
     setStarting(true);
     setProgress({});
     try {
-      const { data } = await post(`/vocalstack/transcribe/${file.id}`);
+      const { data } = await post(`/vocalstack/transcribe/${file.id}`, entry ? { documentId: entry.documentId, model: entry.model } : {});
       if (data.transcript) setTranscript(data.transcript);
       setProgress({ pct: data.progress, phase: data.phase });
       timer.current = setTimeout(poll, POLL_MS);
@@ -200,6 +233,7 @@ const FileTranscriber = ({ file, initial, showName }) => {
       " ",
       transcript?.documentId && /* @__PURE__ */ jsxRuntime.jsx(designSystem.Link, { tag: reactRouterDom.Link, to: transcriptPath(transcript.documentId), children: "Open the transcript" })
     ] }),
+    !busy && status !== "failed" && /* @__PURE__ */ jsxRuntime.jsx(MetadataList, { transcript }),
     shownError && /* @__PURE__ */ jsxRuntime.jsx(designSystem.Typography, { textColor: "danger600", variant: "pi", children: shownError })
   ] });
 };
@@ -215,8 +249,8 @@ function audioFiles(value, found = /* @__PURE__ */ new Map(), depth = 0) {
   }
   return [...found.values()];
 }
-const PanelContent = ({ connection, connect, connecting, files }) => /* @__PURE__ */ jsxRuntime.jsx(designSystem.Flex, { alignItems: "stretch", direction: "column", gap: 4, width: "100%", children: !connection.connected ? connection.oneClickConnect ? /* @__PURE__ */ jsxRuntime.jsx(designSystem.Flex, { alignItems: "flex-start", direction: "column", gap: 2, children: /* @__PURE__ */ jsxRuntime.jsx(designSystem.LinkButton, { disabled: connecting, onClick: () => void connect().catch(() => void 0), size: "S", tag: "button", variant: "secondary", children: connecting ? "Waiting for VocalStack…" : "Connect VocalStack" }) }) : /* @__PURE__ */ jsxRuntime.jsx(designSystem.LinkButton, { size: "S", tag: reactRouterDom.Link, to: "/settings/vocalstack", variant: "secondary", children: "Connect VocalStack" }) : files.map((file) => /* @__PURE__ */ jsxRuntime.jsx(FileTranscriber, { file, showName: files.length > 1 }, file.id)) });
-const TranscribePanel = ({ document }) => {
+const PanelContent = ({ connection, connect, connecting, entry, files }) => /* @__PURE__ */ jsxRuntime.jsx(designSystem.Flex, { alignItems: "stretch", direction: "column", gap: 4, width: "100%", children: !connection.connected ? connection.oneClickConnect ? /* @__PURE__ */ jsxRuntime.jsx(designSystem.Flex, { alignItems: "flex-start", direction: "column", gap: 2, children: /* @__PURE__ */ jsxRuntime.jsx(designSystem.LinkButton, { disabled: connecting, onClick: () => void connect().catch(() => void 0), size: "S", tag: "button", variant: "secondary", children: connecting ? "Waiting for VocalStack…" : "Connect VocalStack" }) }) : /* @__PURE__ */ jsxRuntime.jsx(designSystem.LinkButton, { size: "S", tag: reactRouterDom.Link, to: "/settings/vocalstack", variant: "secondary", children: "Connect VocalStack" }) : files.map((file) => /* @__PURE__ */ jsxRuntime.jsx(FileTranscriber, { entry, file, showName: files.length > 1 }, file.id)) });
+const TranscribePanel = ({ document, documentId, model }) => {
   const { allowedActions, isLoading } = admin.useRBAC({ transcribe: PERMISSIONS.transcribe });
   const { connect, connecting, connection } = useConnection();
   const files = audioFiles(document);
@@ -224,7 +258,7 @@ const TranscribePanel = ({ document }) => {
   return {
     title: "VocalStack",
     content: /* @__PURE__ */ jsxRuntime.jsxs(designSystem.Flex, { alignItems: "stretch", direction: "column", gap: 3, width: "100%", children: [
-      /* @__PURE__ */ jsxRuntime.jsx(PanelContent, { connect, connecting, connection, files }),
+      /* @__PURE__ */ jsxRuntime.jsx(PanelContent, { connect, connecting, connection, entry: documentId && model ? { documentId, model } : void 0, files }),
       connection.connected && /* @__PURE__ */ jsxRuntime.jsx(designSystem.Typography, { textColor: "neutral600", variant: "pi", children: "A file added since the last save shows here once the entry is saved." })
     ] })
   };
@@ -237,7 +271,7 @@ const plugin = {
       to: PLUGIN_ID,
       intlLabel: { id: `${PLUGIN_ID}.settings.link`, defaultMessage: "VocalStack" },
       permissions: PERMISSIONS.settings,
-      Component: () => Promise.resolve().then(() => require("./Settings-DORLA9RB.js"))
+      Component: () => Promise.resolve().then(() => require("./Settings-B9YbvdYg.js"))
     });
   },
   bootstrap(app) {

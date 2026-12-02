@@ -1,6 +1,6 @@
 {
   "name": "@vocalstack/strapi",
-  "version": "0.4.1",
+  "version": "0.5.0",
   "description": "VocalStack for Strapi 5: a Transcribe button on every audio file.",
   "license": "MIT",
   "keywords": [
@@ -78,6 +78,6 @@
     "node": ">=20"
   },
   "dependencies": {
-    "@vocalstack/js-sdk": "2.3.1"
+    "@vocalstack/js-sdk": "2.6.0"
   }
 }

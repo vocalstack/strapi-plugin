@@ -31,10 +31,65 @@ type Props = {
   initial?: null | TranscriptData
   /** Show the file's name above its button (more than one file). */
   showName?: boolean
+  /** The entry whose panel this is: with the `metadata` option, its fields give the transcription metadata and tags. */
+  entry?: { documentId: string; model: string }
+}
+
+const LABELS: Record<string, string> = {
+  description: 'Description',
+  episode: 'Episode',
+  event: 'Event',
+  externalId: 'External id',
+  externalUrl: 'External URL',
+  license: 'License',
+  location: 'Location',
+  recordedAt: 'Recorded',
+}
+
+const shown = (v: unknown) => (Array.isArray(v) ? v.join(', ') : typeof v === 'boolean' ? (v ? 'yes' : 'no') : String(v))
+
+/** The transcription's metadata and tags, as VocalStack last answered them. */
+export const MetadataList = ({ transcript }: { transcript?: TranscriptData }) => {
+  const meta = transcript?.metadata ?? {}
+  const rows: [string, string][] = [
+    ...Object.entries(meta)
+      .filter(([k, v]) => k !== 'custom' && v !== null && v !== undefined && v !== '')
+      .map(([k, v]): [string, string] => [LABELS[k] ?? k, shown(v)]),
+    ...Object.entries((meta.custom ?? {}) as Record<string, unknown>)
+      .filter(([, v]) => v !== null && v !== undefined && v !== '')
+      .map(([k, v]): [string, string] => [k, shown(v)]),
+  ]
+  const tags = transcript?.tags ?? []
+  if (!rows.length && !tags.length && !transcript?.metadataError) return null
+  return (
+    <Flex alignItems="stretch" direction="column" gap={1}>
+      {rows.map(([k, v]) => (
+        <Typography key={k} textColor="neutral600" variant="pi">
+          <Typography fontWeight="semiBold" textColor="neutral700" variant="pi">
+            {k}
+          </Typography>{' '}
+          {v}
+        </Typography>
+      ))}
+      {tags.length > 0 && (
+        <Typography textColor="neutral600" variant="pi">
+          <Typography fontWeight="semiBold" textColor="neutral700" variant="pi">
+            Tags
+          </Typography>{' '}
+          {tags.join(', ')}
+        </Typography>
+      )}
+      {transcript?.metadataError && (
+        <Typography textColor="danger600" variant="pi">
+          {transcript.metadataError}
+        </Typography>
+      )}
+    </Flex>
+  )
 }
 
 /** Transcribe, progress and Stop for one Media Library file. Picks a running job back up after a reload. */
-export const FileTranscriber = ({ file, initial, showName }: Props) => {
+export const FileTranscriber = ({ entry, file, initial, showName }: Props) => {
   const { get, post } = useFetchClient()
   const { toggleNotification } = useNotification()
   const [transcript, setTranscript] = useState<TranscriptData | undefined>(initial ?? undefined)
@@ -119,7 +174,7 @@ export const FileTranscriber = ({ file, initial, showName }: Props) => {
     setStarting(true)
     setProgress({})
     try {
-      const { data } = await post<StatusResponse>(`/vocalstack/transcribe/${file.id}`)
+      const { data } = await post<StatusResponse>(`/vocalstack/transcribe/${file.id}`, entry ? { documentId: entry.documentId, model: entry.model } : {})
       if (data.transcript) setTranscript(data.transcript)
       setProgress({ pct: data.progress, phase: data.phase })
       timer.current = setTimeout(poll, POLL_MS)
@@ -189,6 +244,7 @@ export const FileTranscriber = ({ file, initial, showName }: Props) => {
           )}
         </Typography>
       )}
+      {!busy && status !== 'failed' && <MetadataList transcript={transcript} />}
       {shownError && (
         <Typography textColor="danger600" variant="pi">
           {shownError}
