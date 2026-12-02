@@ -41,6 +41,169 @@ const stopPolling = () => {
   clearInterval(timer);
   timer = void 0;
 };
+const SYSTEM_KEYS = ["recordedAt", "location", "event", "description", "externalId", "externalUrl", "episode", "license"];
+const CUSTOM_KEY = /^custom\.[A-Za-z][A-Za-z0-9_]{0,39}$/;
+function mappingProblem(uid, m) {
+  if (!m || typeof m !== "object" || Array.isArray(m)) return `metadata['${uid}'] is { fields?, tags?, externalId? }.`;
+  const { externalId, fields, tags } = m;
+  if (externalId !== void 0 && typeof externalId !== "boolean") return `metadata['${uid}'].externalId is true or false.`;
+  if (tags !== void 0 && (typeof tags !== "string" || !tags)) return `metadata['${uid}'].tags is the name of the entry's tags field.`;
+  if (fields !== void 0) {
+    if (!fields || typeof fields !== "object" || Array.isArray(fields)) return `metadata['${uid}'].fields maps VocalStack keys to the entry's fields.`;
+    for (const [key, path2] of Object.entries(fields)) {
+      if (!SYSTEM_KEYS.includes(key) && !CUSTOM_KEY.test(key)) return `metadata['${uid}'].fields: "${key}" is not a VocalStack key (${SYSTEM_KEYS.join(", ")}, or custom.<key>).`;
+      if (typeof path2 !== "string" || !path2) return `metadata['${uid}'].fields.${key} is the name of one of the entry's fields.`;
+    }
+  }
+}
+function mappedPaths(m) {
+  return [...Object.values(m.fields ?? {}), ...m.tags ? [m.tags] : []].map((p) => p.split(".").filter(Boolean));
+}
+function valueAt(entry, path2) {
+  if (!path2.length) return entry;
+  if (Array.isArray(entry)) return entry.flatMap((e) => [valueAt(e, path2)].flat()).filter((v) => v !== void 0 && v !== null);
+  if (!entry || typeof entry !== "object") return void 0;
+  return valueAt(entry[path2[0]], path2.slice(1));
+}
+const label = (v) => {
+  if (typeof v === "string") return v.trim() || void 0;
+  if (typeof v === "number" || typeof v === "boolean") return String(v);
+  if (v instanceof Date) return v.toISOString();
+  if (v && typeof v === "object") {
+    const o = v;
+    for (const k of ["name", "title", "label", "slug"]) if (typeof o[k] === "string" && o[k].trim()) return o[k].trim();
+  }
+};
+const blocksText = (v) => {
+  if (!Array.isArray(v) || !v.every((b) => b && typeof b === "object" && "type" in b)) return void 0;
+  const walk = (n) => Array.isArray(n) ? n.map(walk).join("") : n && typeof n === "object" ? typeof n.text === "string" ? n.text : walk(n.children) : "";
+  return v.map(walk).filter(Boolean).join("\n").trim() || void 0;
+};
+const asText = (v) => {
+  const rich = blocksText(v);
+  if (rich) return rich;
+  const list = (Array.isArray(v) ? v : [v]).map(label).filter((s) => Boolean(s));
+  return list.length ? list.join(", ") : null;
+};
+const asDate = (v) => {
+  const s = v instanceof Date ? v.toISOString() : typeof v === "string" ? v.trim() : typeof v === "number" ? new Date(v).toISOString() : "";
+  if (!s) return null;
+  if (/^\d{4}-\d{2}-\d{2}$/.test(s)) return s;
+  const d = new Date(s);
+  return Number.isNaN(d.getTime()) ? null : d.toISOString();
+};
+const asNumber = (v) => {
+  const n = typeof v === "number" ? v : typeof v === "string" && v.trim() ? Number(v) : NaN;
+  return Number.isFinite(n) ? n : null;
+};
+const asCustom = (v) => {
+  if (typeof v === "number" || typeof v === "boolean") return Number.isFinite(v) || typeof v === "boolean" ? v : null;
+  if (Array.isArray(v) && !blocksText(v)) {
+    const list = [...new Set(v.map(label).filter((s) => Boolean(s)))];
+    return list.length ? list : null;
+  }
+  return asText(v);
+};
+function tagNames(v) {
+  const raw = typeof v === "string" ? v.split(",") : Array.isArray(v) ? v.map(label) : v === void 0 || v === null ? [] : [label(v)];
+  const seen2 = /* @__PURE__ */ new Set();
+  const out = [];
+  for (const r of raw) {
+    const name = (r ?? "").trim().slice(0, 40);
+    if (name && !seen2.has(name.toLowerCase())) {
+      seen2.add(name.toLowerCase());
+      out.push(name);
+    }
+  }
+  return out;
+}
+function entryMetadata(entry, m, at) {
+  const metadata = {};
+  for (const [key, path2] of Object.entries(m.fields ?? {})) {
+    const v = valueAt(entry, path2.split(".").filter(Boolean));
+    if (key.startsWith("custom.")) (metadata.custom ??= {})[key.slice(7)] = asCustom(v);
+    else if (key === "recordedAt") metadata.recordedAt = asDate(v);
+    else if (key === "episode") metadata.episode = asNumber(v);
+    else metadata[key] = asText(v);
+  }
+  if (m.externalId !== false && !("externalId" in metadata) && typeof entry.documentId === "string" && entry.documentId) {
+    metadata.externalId = at.audioFiles > 1 ? `${entry.documentId}:${at.fileId}` : entry.documentId;
+  }
+  return { metadata, tags: m.tags ? tagNames(valueAt(entry, m.tags.split(".").filter(Boolean))) : [] };
+}
+function withoutEmpty(m) {
+  const out = {};
+  for (const [k, v] of Object.entries(m)) {
+    if (k === "custom") {
+      const custom = Object.fromEntries(Object.entries(v).filter(([, x]) => x !== null));
+      if (Object.keys(custom).length) out.custom = custom;
+    } else if (v !== null && v !== void 0) out[k] = v;
+  }
+  return Object.keys(out).length ? out : void 0;
+}
+function metadataPatch(before, next) {
+  const had = (k, ck) => {
+    const v = ck === void 0 ? before?.[k] : before?.custom?.[ck];
+    return v !== void 0 && v !== null;
+  };
+  const out = {};
+  for (const [k, v] of Object.entries(next)) {
+    if (k === "custom") {
+      for (const [ck, cv] of Object.entries(v)) if (cv !== null || had("custom", ck)) (out.custom ??= {})[ck] = cv;
+    } else if (v !== null || had(k)) out[k] = v;
+  }
+  for (const [k, v] of Object.entries(before ?? {})) {
+    if (k === "custom") {
+      for (const [ck, cv] of Object.entries(v)) if (cv !== null && !(next.custom && ck in next.custom)) (out.custom ??= {})[ck] = null;
+    } else if (v !== null && !(k in next)) out[k] = null;
+  }
+  if (out.custom && !Object.keys(out.custom).length) delete out.custom;
+  return out;
+}
+function tagChanges(sentBefore, next, current) {
+  const lower = (l) => new Set(l.map((s) => s.toLowerCase()));
+  const has = lower(current);
+  const wanted = lower(next);
+  return {
+    add: next.filter((n) => !has.has(n.toLowerCase())),
+    remove: sentBefore.filter((n) => !wanted.has(n.toLowerCase()) && has.has(n.toLowerCase()))
+  };
+}
+function sameSent(a, b) {
+  if (!a) return false;
+  const stable = (v) => Array.isArray(v) ? `[${v.map(stable).join(",")}]` : v && typeof v === "object" ? `{${Object.keys(v).sort().map((k) => `${JSON.stringify(k)}:${stable(v[k])}`).join(",")}}` : JSON.stringify(v ?? null);
+  const tags = (t) => [...t].map((s) => s.toLowerCase()).sort();
+  return stable(a.metadata) === stable(b.metadata) && stable(tags(a.tags ?? [])) === stable(tags(b.tags));
+}
+function audioFileIds(value, found = /* @__PURE__ */ new Set(), depth = 0) {
+  if (value && typeof value === "object" && depth < 12) {
+    if (Array.isArray(value)) value.forEach((v) => audioFileIds(v, found, depth + 1));
+    else {
+      const v = value;
+      if (typeof v.mime === "string" && typeof v.id === "number" && "url" in v) {
+        if (v.mime.startsWith("audio/")) found.add(v.id);
+      } else Object.values(v).forEach((x) => audioFileIds(x, found, depth + 1));
+    }
+  }
+  return [...found];
+}
+const nested = (p) => Object.keys(p).length ? { populate: p } : true;
+function populateFor(schemas, uid, paths, depth = 0) {
+  const out = {};
+  if (depth > 5) return out;
+  for (const [name, a] of Object.entries(schemas.attributesOf(uid) ?? {})) {
+    const below = paths.filter((p) => p[0] === name).map((p) => p.slice(1));
+    if (a.type === "media") out[name] = true;
+    else if (a.type === "component" && a.component) out[name] = nested(populateFor(schemas, a.component, below, depth + 1));
+    else if (a.type === "dynamiczone" && a.components?.length) out[name] = { on: Object.fromEntries(a.components.map((c) => [c, nested(populateFor(schemas, c, below, depth + 1))])) };
+    else if (a.type === "relation" && below.length && a.target) {
+      const deeper = below.filter((p) => p.length > 1);
+      out[name] = deeper.length ? nested(populateFor(schemas, a.target, deeper, depth + 1)) : true;
+    }
+  }
+  return out;
+}
+const externalIdTaken = (id) => `Another transcription in the VocalStack workspace already has the external id "${String(id ?? "")}". Change it there, or map externalId to another field (or set externalId: false) in the plugin's metadata option.`;
 const config = {
   default: {
     autoTranscribe: false,
@@ -52,6 +215,13 @@ const config = {
       throw new Error("vocalstack: apiKey is a VocalStack API key and starts with vs_key_.");
     }
     if (config2.fileURL !== void 0 && typeof config2.fileURL !== "function") throw new Error("vocalstack: fileURL is a function ({ file, strapi }) => string.");
+    if (config2.metadata !== void 0) {
+      if (!config2.metadata || typeof config2.metadata !== "object" || Array.isArray(config2.metadata)) throw new Error("vocalstack: metadata maps content type uids ('api::episode.episode') to { fields, tags, externalId }.");
+      for (const [uid, m] of Object.entries(config2.metadata)) {
+        const problem = mappingProblem(uid, m);
+        if (problem) throw new Error(`vocalstack: ${problem}`);
+      }
+    }
     for (const key of ["apiURL", "dashboardURL"]) {
       if (config2[key]) new URL(config2[key]);
     }
@@ -62,7 +232,7 @@ const collectionName = "vocalstack_transcripts";
 const info = { "singularName": "transcript", "pluralName": "transcripts", "displayName": "Transcript", "description": "VocalStack transcripts of Media Library audio files." };
 const options = { "draftAndPublish": false };
 const pluginOptions = { "content-manager": { "visible": true }, "content-type-builder": { "visible": false } };
-const attributes = { "fileName": { "type": "string" }, "file": { "type": "media", "multiple": false, "allowedTypes": ["audios"] }, "fileId": { "type": "integer", "required": true, "unique": true }, "status": { "type": "enumeration", "enum": ["idle", "processing", "done", "failed"], "default": "idle" }, "transcript": { "type": "text" }, "sentences": { "type": "json" }, "language": { "type": "string" }, "error": { "type": "text" }, "recordingId": { "type": "string" }, "transcriptionId": { "type": "string" }, "jobRecordingId": { "type": "string" }, "jobTranscriptionId": { "type": "string" }, "transcribedAt": { "type": "datetime" } };
+const attributes = { "fileName": { "type": "string" }, "file": { "type": "media", "multiple": false, "allowedTypes": ["audios"] }, "fileId": { "type": "integer", "required": true, "unique": true }, "status": { "type": "enumeration", "enum": ["idle", "processing", "done", "failed"], "default": "idle" }, "transcript": { "type": "text" }, "sentences": { "type": "json" }, "language": { "type": "string" }, "error": { "type": "text" }, "recordingId": { "type": "string" }, "transcriptionId": { "type": "string" }, "jobRecordingId": { "type": "string" }, "jobTranscriptionId": { "type": "string" }, "transcribedAt": { "type": "datetime" }, "entryModel": { "type": "string" }, "entryDocumentId": { "type": "string" }, "metadata": { "type": "json" }, "tags": { "type": "json" }, "metadataError": { "type": "text" }, "metadataSent": { "type": "json", "private": true } };
 const schema = {
   kind,
   collectionName,
@@ -74,7 +244,7 @@ const schema = {
 const contentTypes = {
   transcript: { schema }
 };
-const VERSION = "0.4.1";
+const VERSION = "0.5.0";
 const USER_AGENT = `VocalStack-Strapi/${VERSION}`;
 const DEFAULT_API_URL = "https://api.vocalstack.com";
 const DEFAULT_DASHBOARD_URL = "https://app.vocalstack.com";
@@ -125,13 +295,30 @@ class VocalStackAPI {
   }
   transcribeURL(url, opts) {
     return this.call(
-      (sdk2) => sdk2.transcriptions.create({ name: opts.name, settings: createSettings(opts), url }, { idempotencyKey: opts.idempotencyKey })
+      (sdk2) => sdk2.transcriptions.create({ metadata: opts.metadata, name: opts.name, settings: createSettings(opts), url }, { idempotencyKey: opts.idempotencyKey })
     );
   }
   transcribeFile(file, fileName, opts) {
     return this.call(
-      (sdk2) => sdk2.transcriptions.create({ file, fileName, name: opts.name, settings: createSettings(opts) }, { idempotencyKey: opts.idempotencyKey })
+      (sdk2) => sdk2.transcriptions.create({ file, fileName, metadata: opts.metadata, name: opts.name, settings: createSettings(opts) }, { idempotencyKey: opts.idempotencyKey })
     );
+  }
+  get(transcriptionId) {
+    return this.call((sdk2) => sdk2.transcriptions.get(transcriptionId));
+  }
+  /** Only the metadata keys given change; null clears one. */
+  updateMetadata(transcriptionId, metadata) {
+    return this.call((sdk2) => sdk2.transcriptions.update(transcriptionId, { metadata }));
+  }
+  tags() {
+    return this.call((sdk2) => sdk2.tags.list());
+  }
+  createTag(name) {
+    return this.call((sdk2) => sdk2.tags.create({ name }));
+  }
+  /** Put one tag on, or take it off, these transcriptions. */
+  tagTranscriptions(tagId, change) {
+    return this.call((sdk2) => sdk2.tags.tagTranscriptions(tagId, { add: change.add ?? [], remove: change.remove ?? [] }));
   }
   job(transcriptionId) {
     return this.call((sdk2) => sdk2.transcriptions.job(transcriptionId));
@@ -283,7 +470,26 @@ class RouteError extends Error {
     this.code = code;
   }
 }
-const FIELDS = ["documentId", "fileId", "fileName", "status", "transcript", "sentences", "language", "error", "transcriptionId", "jobTranscriptionId", "transcribedAt"];
+const FIELDS = [
+  "documentId",
+  "fileId",
+  "fileName",
+  "status",
+  "transcript",
+  "sentences",
+  "language",
+  "error",
+  "transcriptionId",
+  "jobTranscriptionId",
+  "transcribedAt",
+  "entryModel",
+  "entryDocumentId",
+  "metadata",
+  "tags",
+  "metadataError"
+];
+const seen = (tx) => ({ metadata: tx.metadata ?? {}, tags: (tx.tags ?? []).map((t) => t.name) });
+const metadataRefusal = (err, metadata) => err instanceof VocalStackAPIError && err.status === 409 ? externalIdTaken(metadata?.externalId) : `VocalStack did not take the metadata: ${err instanceof Error ? err.message : String(err)}`;
 const jobOf = (t) => t.jobTranscriptionId ?? (t.status === "processing" ? t.transcriptionId : void 0) ?? void 0;
 const LEGACY = { jobRecordingId: null, recordingId: null };
 const pick = (entry) => Object.fromEntries(FIELDS.filter((k) => entry?.[k] !== void 0).map((k) => [k, entry?.[k]]));
@@ -304,13 +510,23 @@ function routeError(err) {
 const transcriber = ({ strapi }) => {
   const settings2 = () => strapi.plugin(PLUGIN_ID).service("settings");
   const transcripts = () => strapi.documents(TRANSCRIPT_UID);
-  const queues = /* @__PURE__ */ new Map();
-  const serially = (key, run) => {
-    const next = (queues.get(key) ?? Promise.resolve()).then(run, run);
-    const settled = next.catch(() => void 0);
-    queues.set(key, settled);
-    void settled.then(() => queues.get(key) === settled && queues.delete(key));
-    return next;
+  const queue = () => {
+    const queues = /* @__PURE__ */ new Map();
+    return (key, run) => {
+      const next = (queues.get(key) ?? Promise.resolve()).then(run, run);
+      const settled = next.catch(() => void 0);
+      queues.set(key, settled);
+      void settled.then(() => queues.get(key) === settled && queues.delete(key));
+      return next;
+    };
+  };
+  const serially = queue();
+  const syncing = queue();
+  const mappingOf = (model) => model ? settings2().options().metadata?.[model] : void 0;
+  const sentOf = async (fileId) => {
+    const row = await transcripts().findFirst({ filters: { fileId: { $eq: fileId } } });
+    const sent = row?.metadataSent;
+    return sent && typeof sent === "object" && typeof sent.transcriptionId === "string" ? sent : void 0;
   };
   const finishing = /* @__PURE__ */ new Map();
   const api = async () => {
@@ -337,7 +553,7 @@ const transcriber = ({ strapi }) => {
       });
     },
     /** Start a job for this file on VocalStack. */
-    async start(fileOrId, origin) {
+    async start(fileOrId, origin, from) {
       const file = typeof fileOrId === "number" ? await self.file(fileOrId) : fileOrId;
       if (!file.mime?.startsWith("audio/")) throw new RouteError(400, "Only audio files can be transcribed.");
       const client2 = await api();
@@ -347,13 +563,31 @@ const transcriber = ({ strapi }) => {
       const url = await resolveFileURL(strapi, file, options2, origin);
       if (!url) throw new RouteError(400, "There is no audio file here.");
       const name = file.name || `file ${file.id}`;
-      const call = { idempotencyKey: `strapi:file:${file.id}:${randomUUID()}`, name, spokenLanguage: options2.spokenLanguage };
+      const ref = from && mappingOf(from.model) ? from : current.entryModel && current.entryDocumentId && mappingOf(current.entryModel) ? { documentId: current.entryDocumentId, model: current.entryModel } : void 0;
+      const wanted = ref ? await self.wantedFor(ref, file.id).catch((err) => void strapi.log.warn(`[vocalstack] reading ${ref.model} ${ref.documentId}: ${err.message}`)) : void 0;
+      const sent = await sentOf(file.id);
+      if (wanted?.metadata.externalId && sent?.metadata.externalId === wanted.metadata.externalId) {
+        await client2.updateMetadata(sent.transcriptionId, { externalId: null }).catch(() => void 0);
+      }
+      const metadata = wanted ? withoutEmpty(wanted.metadata) : void 0;
+      const call = { idempotencyKey: `strapi:file:${file.id}:${randomUUID()}`, metadata, name, spokenLanguage: options2.spokenLanguage };
       try {
         const tx = isPublicURL(url) ? await client2.transcribeURL(url, call) : await client2.transcribeFile(await fetchFile(strapi, file, url), file.name || decodeURIComponent(new URL(url).pathname.split("/").pop() || "audio"), call);
         if (!tx.job) throw new Error("VocalStack did not start a job for this file.");
-        const transcript = await self.save(file, { error: null, jobTranscriptionId: tx.id, status: "processing" });
+        let tagged = { tags: (tx.tags ?? []).map((t) => t.name) };
+        if (wanted?.tags.length) tagged = await self.applyTags(client2, tx.id, { add: wanted.tags, remove: [] }, tx.tags ?? []);
+        const linked = ref && wanted ? {
+          entryDocumentId: ref.documentId,
+          entryModel: ref.model,
+          metadata: tx.metadata ?? {},
+          metadataError: tagged.error ?? null,
+          metadataSent: { metadata: wanted.metadata, tags: tagged.error ? [] : wanted.tags, transcriptionId: tx.id },
+          tags: tagged.tags
+        } : {};
+        const transcript = await self.save(file, { error: null, jobTranscriptionId: tx.id, status: "processing", ...linked });
         return { phase: tx.job.state, progress: 0, status: "processing", transcript };
       } catch (err) {
+        if (metadata && err instanceof VocalStackAPIError && err.status === 409 && err.code === "conflict") throw new RouteError(409, externalIdTaken(metadata.externalId), "external_id_taken");
         throw routeError(err);
       }
     },
@@ -433,7 +667,9 @@ const transcriber = ({ strapi }) => {
     async saveTranscript(client2, file, transcriptionId) {
       const transcript = await client2.transcript(transcriptionId);
       const sentences = toSentences(transcript);
+      const now = await client2.get(transcriptionId).then(seen, () => void 0);
       const saved = await self.save(file, {
+        ...now,
         error: null,
         jobTranscriptionId: null,
         language: transcript.lang ?? transcript.sentences.find((s) => s.language)?.language ?? null,
@@ -444,6 +680,106 @@ const transcriber = ({ strapi }) => {
         transcriptionId
       });
       return { progress: 100, status: "done", transcript: saved };
+    },
+    /** The metadata and tags an entry gives one of its files, from the `metadata` option; undefined when its type is not mapped or it is gone. */
+    async wantedFor(ref, fileId) {
+      const mapping = mappingOf(ref.model);
+      if (!mapping) return void 0;
+      const entry = await self.entry(ref);
+      if (!entry) return void 0;
+      return entryMetadata(entry, mapping, { audioFiles: Math.max(1, audioFileIds(entry).length), fileId });
+    },
+    /** An entry with every media field and the relations its mapping reads. */
+    async entry(ref) {
+      const mapping = mappingOf(ref.model);
+      if (!mapping) return null;
+      const schemas = { attributesOf: (uid) => strapi.getModel(uid)?.attributes };
+      const docs = strapi.documents(ref.model);
+      return docs.findOne({ documentId: ref.documentId, populate: populateFor(schemas, ref.model, mappedPaths(mapping)) });
+    },
+    /**
+     * Tags by name onto a transcription: each found in the workspace however it is cased, or made.
+     * Answers the tags it has after, and why not when VocalStack refused.
+     */
+    async applyTags(client2, transcriptionId, change, current) {
+      const names = current.map((t) => t.name);
+      const same = (a) => (t) => t.name.toLowerCase() === a.toLowerCase();
+      let all;
+      try {
+        for (const name of change.add) {
+          all ??= await client2.tags();
+          let tag = all.find(same(name));
+          if (!tag) {
+            tag = await client2.createTag(name).catch(async (err) => {
+              if (!(err instanceof VocalStackAPIError) || err.status !== 409) throw err;
+              all = await client2.tags();
+              const found = all.find(same(name));
+              if (!found) throw err;
+              return found;
+            });
+            all.push(tag);
+          }
+          await client2.tagTranscriptions(tag.id, { add: [transcriptionId] });
+          if (!names.some((n) => same(n)({ name }))) names.push(tag.name);
+        }
+        for (const name of change.remove) {
+          const tag = current.find(same(name));
+          if (!tag) continue;
+          await client2.tagTranscriptions(tag.id, { remove: [transcriptionId] });
+          names.splice(names.findIndex((n) => same(n)({ name })), 1);
+        }
+        return { tags: names };
+      } catch (err) {
+        return { error: `VocalStack did not take the tags: ${err instanceof Error ? err.message : String(err)}`, tags: names };
+      }
+    },
+    /**
+     * After an entry of a mapped type is saved: its audio files' transcriptions get its metadata
+     * and tags again, when they changed since they were last sent. Never throws; a refusal is kept
+     * on the transcript (`metadataError`) and tried again at the next save.
+     */
+    async syncEntry(model, documentId) {
+      const mapping = mappingOf(model);
+      const apiKey = await settings2().apiKey();
+      if (!mapping || !apiKey) return;
+      const entry = await self.entry({ documentId, model });
+      if (!entry) return;
+      const ids = audioFileIds(entry);
+      if (!ids.length) return;
+      const client2 = new VocalStackAPI(apiKey, settings2().options().apiURL);
+      const rows = await transcripts().findMany({ filters: { fileId: { $in: ids } }, limit: ids.length });
+      for (const row of rows) {
+        const fileId = Number(row.fileId);
+        await syncing(fileId, async () => {
+          const current = pick(await transcripts().findFirst({ filters: { fileId: { $eq: fileId } } }));
+          const target = current.status === "processing" ? jobOf(current) : current.transcriptionId;
+          if (!target) return;
+          if (current.entryModel && current.entryDocumentId && (current.entryModel !== model || current.entryDocumentId !== documentId)) return;
+          const wanted = entryMetadata(entry, mapping, { audioFiles: ids.length, fileId });
+          const raw = await sentOf(fileId);
+          const before = raw?.transcriptionId === target ? raw : void 0;
+          if (before && current.entryModel && !current.metadataError && sameSent(before, wanted)) return;
+          const file = await self.file(fileId).catch(() => void 0);
+          if (!file) return;
+          const link = { entryDocumentId: documentId, entryModel: model };
+          try {
+            const patch = metadataPatch(before?.metadata, wanted.metadata);
+            const tx = Object.keys(patch).length ? await client2.updateMetadata(target, patch) : await client2.get(target);
+            const tagged = await self.applyTags(client2, target, tagChanges(before?.tags ?? [], wanted.tags, (tx.tags ?? []).map((t) => t.name)), tx.tags ?? []);
+            await self.save(file, {
+              ...link,
+              metadata: tx.metadata ?? {},
+              metadataError: tagged.error ?? null,
+              metadataSent: { metadata: wanted.metadata, tags: tagged.error ? before?.tags ?? [] : wanted.tags, transcriptionId: target },
+              tags: tagged.tags
+            });
+          } catch (err) {
+            if (notFound(err)) return;
+            await self.save(file, { ...link, metadataError: metadataRefusal(err, wanted.metadata) });
+            strapi.log.warn(`[vocalstack] metadata of file ${fileId}: ${err.message}`);
+          }
+        });
+      }
     },
     /** Statuses for several files at once (the Media Library list and the side panel). */
     async many(fileIds) {
@@ -517,12 +853,12 @@ const controller = ({ strapi }) => {
       const me = await new VocalStackAPI(apiKey, options2.apiURL).me().catch(() => void 0);
       if (me) {
         const workspace2 = workspaceOf(me) ?? null;
-        const seen = { account: workspace2?.name ?? known.account ?? (stored ? accountLabel(me) : void 0) ?? null, workspace: workspace2 };
-        if (!stored) configKey = { ...seen, apiKey };
-        else if (JSON.stringify([seen.account, seen.workspace]) !== JSON.stringify([stored.account ?? null, stored.workspace ?? null])) {
-          if ((await settings2().read()).apiKey === apiKey) await settings2().write(seen);
+        const seen2 = { account: workspace2?.name ?? known.account ?? (stored ? accountLabel(me) : void 0) ?? null, workspace: workspace2 };
+        if (!stored) configKey = { ...seen2, apiKey };
+        else if (JSON.stringify([seen2.account, seen2.workspace]) !== JSON.stringify([stored.account ?? null, stored.workspace ?? null])) {
+          if ((await settings2().read()).apiKey === apiKey) await settings2().write(seen2);
         }
-        known = seen;
+        known = seen2;
       }
     }
     const workspace = known.workspace ? { ...known.workspace, iconUrl: await workspaceIcon(options2.apiURL, known.workspace.iconUrl, icon) } : void 0;
@@ -632,7 +968,9 @@ const controller = ({ strapi }) => {
       page(workspace ? `Connected to the VocalStack workspace ${workspace.name}.` : account ? `Connected to VocalStack as ${account}.` : "Connected to VocalStack.", true);
     },
     transcribe: route(async (ctx) => {
-      const result = await transcriber2().start(fileId(ctx), ctx.request.origin);
+      const body = ctx.request.body ?? {};
+      const from = typeof body.model === "string" && typeof body.documentId === "string" && body.model && body.documentId ? { documentId: body.documentId, model: body.model } : void 0;
+      const result = await transcriber2().start(fileId(ctx), ctx.request.origin, from);
       ctx.status = result.status === "processing" && result.progress === 0 ? 202 : 200;
       ctx.body = result;
     }),
@@ -678,7 +1016,22 @@ const controllers = {
 const destroy = () => {
   stopPolling();
 };
-const register = () => {
+const SAVES = /* @__PURE__ */ new Set(["create", "update", "publish"]);
+const register = ({ strapi }) => {
+  strapi.documents.use(async (context, next) => {
+    const result = await next();
+    const options2 = strapi.config.get(`plugin::${PLUGIN_ID}`) ?? {};
+    if (options2.enabled === false || !SAVES.has(context.action) || !options2.metadata?.[context.uid]) return result;
+    const saved = Array.isArray(result) ? result[0] : result;
+    const documentId = saved?.documentId ?? saved?.entries?.[0]?.documentId ?? context.params?.documentId;
+    if (documentId) {
+      setImmediate(() => {
+        const transcriber2 = strapi.plugin(PLUGIN_ID).service("transcriber");
+        transcriber2.syncEntry(context.uid, documentId).catch((err) => strapi.log.warn(`[vocalstack] metadata of ${context.uid} ${documentId}: ${err.message}`));
+      });
+    }
+    return result;
+  });
 };
 const authenticated = ["admin::isAuthenticatedAdmin"];
 const can = (action) => [...authenticated, { name: "admin::hasPermissions", config: { actions: [`plugin::vocalstack.${action}`] } }];
