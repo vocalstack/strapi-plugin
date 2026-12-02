@@ -348,7 +348,7 @@ test('a public link is sent as a link: name, language and an idempotency key go 
   assert.equal(calls[0].auth, 'Bearer vs_key');
   assert.equal(calls[0].headers.get('content-type'), 'application/json');
   assert.match(calls[0].headers.get('idempotency-key'), /^strapi:file:5:/);
-  assert.deepEqual(JSON.parse(calls[0].body), { name: 'talk.mp3', settings: { spokenLanguage: 'en' }, url: 'https://cdn.example.com/talk.mp3' });
+  assert.deepEqual(JSON.parse(calls[0].body), { name: 'talk.mp3', settings: { summary: true, title: true, summaryTranslations: true, spokenLanguage: 'en' }, url: 'https://cdn.example.com/talk.mp3' });
 });
 
 test('a file VocalStack cannot reach is sent as bytes, in a `file` part beside its `options`', async () => {
@@ -362,7 +362,7 @@ test('a file VocalStack cannot reach is sent as bytes, in a `file` part beside i
   assert.equal(c.status, 202);
   assert.equal(state.entry.status, 'processing');
   const sent = calls.find((x) => x.url.endsWith('/v1/transcriptions'));
-  assert.deepEqual(JSON.parse(sent.form.get('options')), { name: 'talk.mp3' });
+  assert.deepEqual(JSON.parse(sent.form.get('options')), { name: 'talk.mp3', settings: { summary: true, title: true, summaryTranslations: true } });
   assert.equal(sent.form.get('file').name, 'talk.mp3');
   assert.equal(await sent.form.get('file').text(), 'ID3 not really audio');
   assert.match(sent.headers.get('idempotency-key'), /^strapi:file:5:/);

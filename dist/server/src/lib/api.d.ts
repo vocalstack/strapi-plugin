@@ -4,7 +4,7 @@
  * Contract: https://api.vocalstack.com/v1/openapi.json
  */
 /** Lets VocalStack record transcriptions made here as origin `strapi`. */
-export declare const USER_AGENT = "VocalStack-Strapi/0.4.0";
+export declare const USER_AGENT = "VocalStack-Strapi/0.4.1";
 export declare const DEFAULT_API_URL = "https://api.vocalstack.com";
 export declare const DEFAULT_DASHBOARD_URL = "https://app.vocalstack.com";
 /** `stopped`: its owner stopped it before it was done (here, or in the VocalStack dashboard). */

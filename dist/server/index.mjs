@@ -74,7 +74,7 @@ const schema = {
 const contentTypes = {
   transcript: { schema }
 };
-const VERSION = "0.4.0";
+const VERSION = "0.4.1";
 const USER_AGENT = `VocalStack-Strapi/${VERSION}`;
 const DEFAULT_API_URL = "https://api.vocalstack.com";
 const DEFAULT_DASHBOARD_URL = "https://app.vocalstack.com";
@@ -107,6 +107,7 @@ async function toAPIError(err) {
   }
   return new VocalStackAPIError(500, "http_error", err instanceof Error ? err.message : String(err));
 }
+const createSettings = (opts) => ({ summary: true, title: true, summaryTranslations: true, ...opts.spokenLanguage ? { spokenLanguage: opts.spokenLanguage } : {} });
 class VocalStackAPI {
   constructor(apiKey, baseURL = DEFAULT_API_URL) {
     this.apiKey = apiKey;
@@ -124,12 +125,12 @@ class VocalStackAPI {
   }
   transcribeURL(url, opts) {
     return this.call(
-      (sdk2) => sdk2.transcriptions.create({ name: opts.name, settings: opts.spokenLanguage ? { spokenLanguage: opts.spokenLanguage } : void 0, url }, { idempotencyKey: opts.idempotencyKey })
+      (sdk2) => sdk2.transcriptions.create({ name: opts.name, settings: createSettings(opts), url }, { idempotencyKey: opts.idempotencyKey })
     );
   }
   transcribeFile(file, fileName, opts) {
     return this.call(
-      (sdk2) => sdk2.transcriptions.create({ file, fileName, name: opts.name, settings: opts.spokenLanguage ? { spokenLanguage: opts.spokenLanguage } : void 0 }, { idempotencyKey: opts.idempotencyKey })
+      (sdk2) => sdk2.transcriptions.create({ file, fileName, name: opts.name, settings: createSettings(opts) }, { idempotencyKey: opts.idempotencyKey })
     );
   }
   job(transcriptionId) {

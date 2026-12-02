@@ -89,6 +89,8 @@ async function toAPIError(err: unknown): Promise<VocalStackAPIError> {
   return new VocalStackAPIError(500, 'http_error', err instanceof Error ? err.message : String(err))
 }
 
+const createSettings = (opts: { spokenLanguage?: string }) => ({ summary: true, title: true, summaryTranslations: true, ...(opts.spokenLanguage ? { spokenLanguage: opts.spokenLanguage } : {}) })
+
 export class VocalStackAPI {
   private sdk: Promise<VocalStack> | undefined
 
@@ -111,13 +113,13 @@ export class VocalStackAPI {
 
   transcribeURL(url: string, opts: { idempotencyKey: string; name: string; spokenLanguage?: string }) {
     return this.call<Transcription>((sdk) =>
-      sdk.transcriptions.create({ name: opts.name, settings: opts.spokenLanguage ? { spokenLanguage: opts.spokenLanguage } : undefined, url } as never, { idempotencyKey: opts.idempotencyKey }),
+      sdk.transcriptions.create({ name: opts.name, settings: createSettings(opts), url } as never, { idempotencyKey: opts.idempotencyKey }),
     )
   }
 
   transcribeFile(file: Blob, fileName: string, opts: { idempotencyKey: string; name: string; spokenLanguage?: string }) {
     return this.call<Transcription>((sdk) =>
-      sdk.transcriptions.create({ file, fileName, name: opts.name, settings: opts.spokenLanguage ? { spokenLanguage: opts.spokenLanguage } : undefined } as never, { idempotencyKey: opts.idempotencyKey }),
+      sdk.transcriptions.create({ file, fileName, name: opts.name, settings: createSettings(opts) } as never, { idempotencyKey: opts.idempotencyKey }),
     )
   }
 
